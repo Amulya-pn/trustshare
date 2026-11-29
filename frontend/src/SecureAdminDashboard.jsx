@@ -27,19 +27,20 @@ import {
 import "./SecureAdminDashboard.css";
 
 const sections = [
-  { label: "Dashboard", path: "/admin", icon: "dashboard" },
-  { label: "User Management", path: "/admin/users", icon: "users" },
-  { label: "File Management", path: "/admin/files", icon: "files" },
-  { label: "Sharing Reports", path: "/admin/sharing-reports", icon: "share" },
-  { label: "Security Dashboard", path: "/admin/security-dashboard", icon: "shield" },
-  { label: "Analytics", path: "/admin/analytics", icon: "chart" },
-  { label: "System Monitoring", path: "/admin/system-monitoring", icon: "monitor" },
-  { label: "Activity Logs", path: "/admin/audit-logs", icon: "activity" },
-  { label: "Storage Analytics", path: "/admin/storage-analytics", icon: "database" },
-  { label: "Security Monitoring", path: "/admin/security-monitoring", icon: "shield" },
-  { label: "Notifications", path: "/admin/notifications", icon: "activity" },
-  { label: "Settings", path: "/admin/settings", icon: "settings" },
+  { label: "Dashboard", path: "/admin", icon: "dashboard", group: "Overview" },
+  { label: "User Management", path: "/admin/users", icon: "users", group: "Platform" },
+  { label: "File Management", path: "/admin/files", icon: "files", group: "Platform" },
+  { label: "Sharing Reports", path: "/admin/sharing-reports", icon: "share", group: "Platform" },
+  { label: "Security Dashboard", path: "/admin/security-dashboard", icon: "shield", group: "Security" },
+  { label: "Security Monitoring", path: "/admin/security-monitoring", icon: "shield", group: "Security" },
+  { label: "Analytics", path: "/admin/analytics", icon: "chart", group: "Infrastructure" },
+  { label: "Storage Analytics", path: "/admin/storage-analytics", icon: "database", group: "Infrastructure" },
+  { label: "System Monitoring", path: "/admin/system-monitoring", icon: "monitor", group: "Infrastructure" },
+  { label: "Activity Logs", path: "/admin/audit-logs", icon: "activity", group: "Operations" },
+  { label: "Notifications", path: "/admin/notifications", icon: "activity", group: "Operations" },
+  { label: "Settings", path: "/admin/settings", icon: "settings", group: "Operations" },
 ];
+const sectionGroups = [...new Set(sections.map(({ group }) => group))];
 
 const overviewActivityTypes = [
   "registration_success",
@@ -108,6 +109,32 @@ function formatDate(value) {
   return Number.isNaN(date.getTime()) ? "Time not recorded" : date.toLocaleString();
 }
 
+function formatShareDate(value, emptyLabel = "Time not recorded") {
+  if (!value) return emptyLabel;
+  const date = new Date(value);
+  return Number.isNaN(date.getTime())
+    ? "Date unavailable"
+    : new Intl.DateTimeFormat(undefined, {
+        year: "numeric",
+        month: "short",
+        day: "numeric",
+        hour: "numeric",
+        minute: "2-digit",
+      }).format(date);
+}
+
+function formatSharePermission(value) {
+  const permission = String(value || "").trim().toLowerCase().replaceAll("_", " ");
+  if (["view", "read", "read only", "view only"].includes(permission)) return "View";
+  if (permission === "download") return "Download";
+  return permission ? permission.replace(/\b\w/g, (letter) => letter.toUpperCase()) : "Not recorded";
+}
+
+function formatShareStatus(value) {
+  const status = String(value || "").trim().toLowerCase();
+  return status ? status[0].toUpperCase() + status.slice(1) : "Not recorded";
+}
+
 function eventTitle(eventType = "") {
   const titles = {
     registration_success: "New account registered",
@@ -163,14 +190,16 @@ function DataTable({
   emptyMessage = "No records found.",
   onViewAll,
   rowKey,
+  showRecordCount = true,
+  tableClassName = "",
 }) {
   return (
-    <section className="admin-card admin-table-card">
+    <section className={`admin-card admin-table-card ${tableClassName}`}>
       {(title || onViewAll) && (
         <header className="admin-card-heading">
           <div>
             {title && <h2>{title}</h2>}
-            {title && <p>{rows.length} records loaded</p>}
+            {title && showRecordCount && <p>{rows.length} records loaded</p>}
           </div>
 
           {onViewAll && (
@@ -187,11 +216,11 @@ function DataTable({
 
       {rows.length > 0 ? (
         <div className="admin-table-wrap">
-          <table>
+          <table className={tableClassName === "admin-file-table" ? tableClassName : undefined}>
             <thead>
               <tr>
-                {columns.map(([label]) => (
-                  <th key={label}>{label}</th>
+                {columns.map(([label], columnIndex) => (
+                  <th className={columnIndex === 0 && tableClassName === "admin-file-table" ? "admin-file-name-column" : undefined} key={label}>{label}</th>
                 ))}
               </tr>
             </thead>
@@ -205,8 +234,8 @@ function DataTable({
                       : `${row.event_type || "record"}-${row.id || index}`
                   }
                 >
-                  {columns.map(([label, render]) => (
-                    <td key={label}>
+                  {columns.map(([label, render], columnIndex) => (
+                    <td className={columnIndex === 0 && tableClassName === "admin-file-table" ? "admin-file-name-column" : undefined} key={label}>
                       {render(row) ?? "Not recorded"}
                     </td>
                   ))}
@@ -222,6 +251,83 @@ function DataTable({
       )}
     </section>
   );
+}
+
+function AdminRecordDrawer({ kind, record, onClose }) {
+  if (!record) return null;
+  const isNotification = kind === "Notification";
+  const isFile = kind === "File";
+  const isShare = kind === "Share";
+  const displayValue = (key, value) => {
+    if (value == null || value === "") return "Not recorded";
+    if (key === "size_bytes" || key === "storage_used_bytes") return `${formatBytes(value)} (${Number(value).toLocaleString()} bytes)`;
+    if (/(created_at|updated_at|expires_at|timestamp|email_sent_at|email_attempted_at)$/i.test(key)) return formatDate(value);
+    if (typeof value === "boolean") return value ? "Yes" : "No";
+    if (Array.isArray(value)) return value.length ? value.join(", ") : "None";
+    if (typeof value === "object") return JSON.stringify(value, null, 2);
+    return String(value);
+  };
+  const heading = record.resource_name || record.name || record.file_name || record.event_type || record.title || `${kind} details`;
+  const fileDetailFields = [
+    ["Type", record.content_type || "Not recorded"],
+    ["Size", displayValue("size_bytes", record.size_bytes)],
+    ["Owner", record.owner_name || record.owner_email || "Not recorded"],
+    ["Owner email", record.owner_email || "Not recorded"],
+    ["Folder", record.folder_id == null ? "Root folder" : `Folder ${record.folder_id}`],
+    ["Created", displayValue("created_at", record.created_at)],
+  ];
+  const visibleFileFields = new Set(["name", "original_name", "content_type", "size_bytes", "owner_name", "owner_email", "folder_id", "created_at"]);
+  const shareDetailFields = [
+    ["Resource", record.resource_name || "Not recorded"],
+    ["Type", record.kind ? formatShareStatus(record.kind) : "Not recorded"],
+    ["Sender", record.owner_name || record.owner_email || "Not recorded"],
+    ["Sender email", record.owner_email || "Not recorded"],
+    ["Recipient", record.recipient_email || "Not recorded"],
+    ["Permission", formatSharePermission(record.permission)],
+    ["Share status", formatShareStatus(record.status)],
+    ["Invitation", record.email_status ? formatShareStatus(record.email_status.replaceAll("_", " ")) : "Not applicable"],
+    ["Expires", formatShareDate(record.expires_at, "No expiry")],
+    ["Created", formatShareDate(record.created_at)],
+  ];
+  const visibleShareFields = new Set(["kind", "resource_name", "owner_name", "owner_email", "recipient_email", "permission", "status", "email_status", "expires_at", "created_at"]);
+  const securityEvent = String(record.notification_type || "").toLowerCase().includes("security")
+    || Boolean(record.event_type);
+  const accessBlocked = /blocked|unauthorized|revoked|expired/i.test(`${record.event_type || ""} ${record.notification_type || ""}`);
+  return <div className="admin-modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}>
+    <section className="admin-card admin-user-detail admin-record-detail" role="dialog" aria-modal="true" aria-labelledby="admin-record-detail-title">
+      <button type="button" className="admin-modal-close" onClick={onClose} aria-label={`Close ${kind} details`}>Close</button>
+      {isNotification ? <div className="admin-notification-detail">
+        <div className="admin-notification-detail-topline">
+          {securityEvent && <span className={`admin-notification-security-badge${accessBlocked ? " is-blocked" : ""}`}>{accessBlocked ? "Access blocked" : "Security event"}</span>}
+          <span className={`admin-notification-read-badge${record.read ? " is-read" : " is-unread"}`}>{record.read ? "Read" : "Unread"}</span>
+        </div>
+        <h2 id="admin-record-detail-title">{record.title || "Notification"}</h2>
+        <p className="admin-notification-message">{record.message || "No message was recorded."}</p>
+        <time className="admin-notification-time" dateTime={record.created_at || undefined}>{record.created_at ? formatDate(record.created_at) : "Time not recorded"}</time>
+        <details className="admin-notification-technical"><summary>Technical details</summary><pre>{JSON.stringify(record, null, 2)}</pre></details>
+      </div> : isShare ? <div className="admin-share-detail">
+        <span className="admin-eyebrow">SHARE DETAILS</span>
+        <div className="admin-user-detail-profile"><span><Icon name={record.kind === "folder" ? "database" : "files"} size={22}/></span><div><h2 id="admin-record-detail-title">{heading}</h2></div></div>
+        <dl className="admin-share-details-grid">{shareDetailFields.map(([label, value]) => <div key={label}><dt>{label}</dt><dd>{value}</dd></div>)}</dl>
+        <details className="admin-share-technical">
+          <summary>Technical details</summary>
+          <dl className="admin-share-technical-list">{Object.entries(record).filter(([key]) => !visibleShareFields.has(key)).map(([key, value]) => <div key={key}><dt>{key.replaceAll("_", " ")}</dt><dd>{displayValue(key, value)}</dd></div>)}</dl>
+        </details>
+      </div> : isFile ? <div className="admin-file-detail">
+        <span className="admin-eyebrow">FILE DETAILS</span>
+        <div className="admin-user-detail-profile"><span><Icon name="files" size={22}/></span><div><h2 id="admin-record-detail-title">{heading}</h2></div></div>
+        <dl className="admin-file-details-grid">{fileDetailFields.map(([label, value]) => <div key={label}><dt>{label}</dt><dd>{value}</dd></div>)}</dl>
+        <details className="admin-file-technical">
+          <summary>Technical details</summary>
+          <dl className="admin-file-technical-list">{Object.entries(record).filter(([key]) => !visibleFileFields.has(key)).map(([key, value]) => <div key={key}><dt>{key.replaceAll("_", " ")}</dt><dd>{displayValue(key, value)}</dd></div>)}</dl>
+        </details>
+      </div> : <>
+        <span className="admin-eyebrow">{kind} details</span>
+        <div className="admin-user-detail-profile"><span><Icon name={kind === "Share" ? "share" : kind === "Audit event" ? "activity" : "files"} size={22}/></span><div><h2 id="admin-record-detail-title">{heading}</h2><p>Read-only record from TrustShare</p></div></div>
+        <dl>{Object.entries(record).map(([key, value]) => <div className="admin-record-detail-row" key={key}><dt>{key.replaceAll("_", " ")}</dt><dd>{displayValue(key, value)}</dd></div>)}</dl>
+      </>}
+    </section>
+  </div>;
 }
 
 
@@ -322,7 +428,7 @@ function SecurityPanel({ overview, security, onNavigate }) {
   const summary = security?.summary || {};
   const events = (security?.recent_security_events || []).slice(0, 4);
   return <section className="admin-card admin-security-card">
-    <header className="admin-card-heading"><div><h2>Security monitoring</h2><p>Recent authentication and access signals</p></div><span className="admin-security-status"><Icon name="shield" size={14}/> Protected</span></header>
+    <header className="admin-card-heading"><div><h2>Security monitoring</h2><p>Recent authentication and access signals</p></div><span className="admin-security-status"><Icon name="shield" size={14}/> Security signals</span></header>
     <div className="admin-security-counts">
       <div><span className="admin-status-dot red"/><span>Failed sign-ins <small>Last 24 hours</small></span><strong>{overview.failed_logins_last_24_hours}</strong></div>
       <div><span className="admin-status-dot violet"/><span>Unauthorized requests <small>Last 7 days</small></span><strong>{summary.unauthorized_access_attempts ?? "—"}</strong></div>
@@ -357,7 +463,7 @@ function EventMix({ auditEvents, overview, analytics }) {
   ];
   const total = items.reduce((sum, item) => sum + item.count, 0);
   return <section className="admin-card admin-resources-card">
-    <header className="admin-card-heading"><div><h2>Platform resources</h2><p>Current records and recent operational activity</p></div><span className="admin-muted-chip">Live totals</span></header>
+    <header className="admin-card-heading"><div><h2>Platform resources</h2><p>Current records and recent operational activity</p></div><span className="admin-muted-chip">Current totals</span></header>
     <div className="admin-resource-total"><span className="admin-resource-icon"><Icon name="database" size={18}/></span><div><small>Storage consumed across accounts</small><strong>{formatBytes(analytics.current_storage_bytes)}</strong></div><span className="admin-resource-note">No platform quota configured</span></div>
     <div className="admin-resource-pair"><div><span>Registered accounts</span><strong>{overview.total_users.toLocaleString()}</strong></div><div><span>Saved file records</span><strong>{overview.total_files.toLocaleString()}</strong></div></div>
     <div className="admin-mix-heading"><strong>Recent activity mix</strong><small>Latest {auditEvents.length} audit records</small></div>
@@ -376,13 +482,17 @@ function QuickActions({ onNavigate }) {
   return <section className="admin-quick-actions"><div className="admin-quick-heading"><div><h2>Administrative actions</h2><p>Jump directly to a platform workspace</p></div></div><div className="admin-action-list">{actions.map(([icon, label, destination]) => <button type="button" key={label} onClick={() => onNavigate(destination)}><Icon name={icon} size={17}/><span>{label}</span><Icon name="arrow" size={14}/></button>)}</div></section>;
 }
 
-function Overview({ overview, security, analytics, auditEvents, platformActivityEvents, activityLoading, activityError, onRefreshActivity, onNavigate }) {
+function Overview({ overview, security, analytics, auditEvents, platformActivityEvents, activityLoading, activityError, onRefreshActivity, onNavigate, activeShares }) {
   return <div className="admin-overview-content">
     <div className="admin-metric-grid">
       <MetricCard icon="users" label="Registered users" value={overview.total_users.toLocaleString()} note="All platform accounts" tone="blue"/>
       <MetricCard icon="files" label="File records" value={overview.total_files.toLocaleString()} note="Current saved records" tone="teal"/>
       <MetricCard icon="database" label="Storage consumed" value={formatBytes(overview.total_storage_bytes)} note="Across all accounts" tone="violet"/>
+      <MetricCard icon="share" label="Active shares" value={activeShares == null ? "—" : activeShares.toLocaleString()} note="Current share records" tone="amber"/>
+      <MetricCard icon="activity" label="Successful sign-ins" value={Number(security.summary?.successful_logins || 0).toLocaleString()} note="Last 7 days" tone="teal"/>
       <MetricCard icon="shield" label="Failed sign-ins" value={overview.failed_logins_last_24_hours.toLocaleString()} note="Last 24 hours" tone="red"/>
+      <MetricCard icon="lock" label="Unauthorized requests" value={Number(security.summary?.unauthorized_access_attempts || 0).toLocaleString()} note="Last 7 days" tone="violet"/>
+      <MetricCard icon="activity" label="Recorded downloads" value={Number(analytics.recorded_download_events || 0).toLocaleString()} note="Recorded audit events" tone="blue"/>
     </div>
     <div className="admin-overview-grid">
       <ActivityFeed rows={platformActivityEvents} loading={activityLoading} error={activityError} onRetry={onRefreshActivity}/>
@@ -397,7 +507,6 @@ function Overview({ overview, security, analytics, auditEvents, platformActivity
 
 function TablePage({
   title,
-  description,
   rows,
   columns,
   empty,
@@ -405,25 +514,13 @@ function TablePage({
   tableTitle = title,
 }) {
   return (
-    <>
-      <div className="admin-page-intro">
-        <div>
-          <span className="admin-eyebrow">
-            PLATFORM MANAGEMENT
-          </span>
-          <h2>{title}</h2>
-          <p>{description}</p>
-        </div>
-      </div>
-
-      <DataTable
-        title={tableTitle}
-        rows={rows}
-        columns={columns}
-        emptyMessage={empty}
-        onViewAll={onViewAll}
-      />
-    </>
+    <DataTable
+      title={tableTitle}
+      rows={rows}
+      columns={columns}
+      emptyMessage={empty}
+      onViewAll={onViewAll}
+    />
   );
 }
 
@@ -555,7 +652,7 @@ function KeyRotationPanel() {
     </section>
   );
 }
-function SecurityDashboard({ data, days, onViewLogs }) {
+function SecurityDashboard({ data, days, onViewLogs, onInspect }) {
   const summary = data.summary || {};
   const changes = data.summary_change_percent || {};
   const daily = data.daily || [];
@@ -570,13 +667,14 @@ function SecurityDashboard({ data, days, onViewLogs }) {
   const loginRows = data.recent_logins || [];
   const changeNote = (change) => change == null ? "No prior-period baseline" : `${change > 0 ? "+" : ""}${change}% vs previous period`;
   return <div className="admin-page-content">
-    <div className="admin-page-intro"><div><span className="admin-eyebrow">TRUSTSHARE SECURITY</span><h2>Security dashboard</h2><p>Authentication and access events recorded over the selected period.</p></div><span className="admin-period-chip"><Icon name="clock" size={14}/> Last {days} days</span></div>
+    <div className="admin-page-intro"><span className="admin-period-chip"><Icon name="clock" size={14}/> Last {days} days</span></div>
     <div className="admin-metric-grid admin-security-metrics">{statCards.map(([label, value, change, tone]) => <MetricCard key={label} icon={tone === "red" || tone === "violet" ? "shield" : "activity"} label={label} value={Number(value || 0).toLocaleString()} note={changeNote(change)} tone={tone}/>)}</div>
     <div className="admin-security-chart-grid"><section className="admin-card"><header className="admin-card-heading"><div><h2>Daily authentication</h2><p>Successful and failed sign-ins</p></div></header><div className="admin-chart-legend"><span><i className="success"/>Successful</span><span><i className="failed"/>Failed</span></div><TrendChart rows={daily}/></section>
       <section className="admin-card"><header className="admin-card-heading"><div><h2>Access controls</h2><p>Unauthorized and blocked attempts</p></div></header><div className="admin-access-bars">{daily.slice(-14).map((row) => { const unauthorized = Number(row.unauthorized_access || 0); const blocked = Number(row.blocked_attempts || 0); const max = Math.max(1, ...daily.map((day) => Number(day.unauthorized_access || 0) + Number(day.blocked_attempts || 0))); return <div key={row.date} title={`${row.date}: ${unauthorized} unauthorized, ${blocked} blocked`}><span><i className="unauthorized" style={{ height: `${unauthorized ? Math.max(4, unauthorized / max * 100) : 0}%` }}/><i className="blocked" style={{ height: `${blocked ? Math.max(4, blocked / max * 100) : 0}%` }}/></span><small>{new Date(`${row.date}T00:00:00`).toLocaleDateString(undefined, { day: "numeric" })}</small></div>; })}{!daily.length && <div className="admin-chart-empty">No access-control events are available.</div>}</div><div className="admin-chart-legend"><span><i className="unauthorized"/>Unauthorized</span><span><i className="blocked"/>Blocked</span></div></section></div>
+    <section className="admin-card admin-security-guidance"><Icon name="shield" size={18}/><p>Unauthorized totals count logged request events. Review the related audit details and account context before classifying activity as an attack.</p></section>
     <KeyRotationPanel />
-    <div className="admin-overview-grid admin-security-tables"><DataTable title="Recent sign-ins" rows={loginRows} emptyMessage="No sign-ins are recorded for this period." columns={[["Account", (row) => row.account_email || (row.user_id ? `User ${row.user_id}` : "Unknown")],["Result", (row) => <span className={`admin-status-pill ${row.event_type === "login_success" ? "good" : row.event_type === "login_blocked" ? "warning" : "bad"}`}>{eventTitle(row.event_type)}</span>],["Time", (row) => formatDate(row.created_at)]]}/>
-      <DataTable title="Recent security events" rows={securityRows} emptyMessage="No security events are recorded for this period." onViewAll={onViewLogs} columns={[["Event", (row) => eventTitle(row.event_type)],["Severity", (row) => row.severity || "Not recorded"],["Account", (row) => row.account_email || (row.user_id ? `User ${row.user_id}` : "Unknown")],["Time", (row) => formatDate(row.created_at)]]}/></div>
+    <div className="admin-overview-grid admin-security-tables"><DataTable title="Recent sign-ins" rows={loginRows} emptyMessage="No sign-ins are recorded for this period." columns={[["Account", (row) => row.account_email || (row.user_id ? `User ${row.user_id}` : "Unknown")],["Result", (row) => <span className={`admin-status-pill ${row.event_type === "login_success" ? "good" : row.event_type === "login_blocked" ? "warning" : "bad"}`}>{eventTitle(row.event_type)}</span>],["Time", (row) => formatDate(row.created_at)],["Details", (row) => <button type="button" className="admin-text-button" onClick={() => onInspect({ kind: "Sign-in event", record: row })}>Inspect</button>]]}/>
+      <DataTable title="Recent security events" rows={securityRows} emptyMessage="No security events are recorded for this period." onViewAll={onViewLogs} columns={[["Event", (row) => eventTitle(row.event_type)],["Severity", (row) => row.severity || "Not recorded"],["Account", (row) => row.account_email || (row.user_id ? `User ${row.user_id}` : "Unknown")],["Time", (row) => formatDate(row.created_at)],["Details", (row) => <button type="button" className="admin-text-button" onClick={() => onInspect({ kind: "Security event", record: row })}>Inspect</button>]]}/></div>
   </div>;
 }
 
@@ -652,8 +750,8 @@ function AdminSettingsPage({ admin, onOpenAccount }) {
     return { ...current, allowed_file_extensions: selected.includes(extension) ? selected.filter((item) => item !== extension) : [...selected, extension].sort() };
   });
 
-  if (loading && !data) return <div className="admin-page-content"><div className="admin-page-intro"><div><span className="admin-eyebrow">PLATFORM MANAGEMENT</span><h2>Settings</h2><p>Review effective platform policies and configuration.</p></div></div><div className="admin-loading-state" role="status"><span className="admin-spinner"/>Loading platform settings…</div></div>;
-  if (!data) return <div className="admin-page-content"><div className="admin-page-intro"><div><span className="admin-eyebrow">PLATFORM MANAGEMENT</span><h2>Settings</h2><p>Review effective platform policies and configuration.</p></div></div><div className="admin-error" role="alert"><div><strong>Platform settings could not be loaded</strong><p>{error}</p></div><button type="button" onClick={loadSettings}>Retry</button></div></div>;
+  if (loading && !data) return <div className="admin-page-content"><div className="admin-loading-state" role="status"><span className="admin-spinner"/>Loading platform settings…</div></div>;
+  if (!data) return <div className="admin-page-content"><div className="admin-error" role="alert"><div><strong>Platform settings could not be loaded</strong><p>{error}</p></div><button type="button" onClick={loadSettings}>Retry</button></div></div>;
 
   const maxUploadGiB = (data.limits.max_upload_size_bytes / 1024 ** 3).toFixed(2);
   const maxQuotaGiB = (data.limits.per_user_storage_quota_bytes / 1024 ** 3).toFixed(2);
@@ -700,7 +798,7 @@ function AdminSettingsPage({ admin, onOpenAccount }) {
   ];
 
   return <div className="admin-page-content">
-    <div className="admin-page-intro"><div><span className="admin-eyebrow">PLATFORM MANAGEMENT</span><h2>Platform settings</h2><p>Manage persisted operational limits and review the security configuration currently enforced by TrustShare.</p></div><button type="button" className="admin-text-button" onClick={loadSettings} disabled={loading}><Icon name="refresh" size={14}/>{loading ? "Refreshing" : "Refresh"}</button></div>
+    <div className="admin-page-intro"><button type="button" className="admin-text-button" onClick={loadSettings} disabled={loading}><Icon name="refresh" size={14}/>{loading ? "Refreshing" : "Refresh"}</button></div>
     {error && <div className="admin-error" role="alert"><div><strong>Settings request failed</strong><p>{error}</p></div><button type="button" onClick={loadSettings}>Retry</button></div>}
     {notice && <div className="admin-settings-success" role="status">{notice}</div>}
     <form className="admin-card admin-settings-edit-card" onSubmit={saveSettings}>
@@ -718,13 +816,15 @@ function AdminSettingsPage({ admin, onOpenAccount }) {
   </div>;
 }
 
-function MonitoringTable({ title, rows, columns, emptyMessage }) {
+function MonitoringTable({ title, rows, columns, emptyMessage, tableClassName = "", showRecordCount }) {
   return (
     <DataTable
       title={title}
       rows={rows}
       columns={columns}
       emptyMessage={emptyMessage}
+      tableClassName={tableClassName}
+      showRecordCount={showRecordCount}
       rowKey={(row, index) => row.alert_id || row.notification_id || row.log_id || `${title}-${index}`}
     />
   );
@@ -737,9 +837,6 @@ function StorageAnalyticsPage({ data }) {
   const maxTypeCount = Math.max(1, ...fileTypes.map((row) => Number(row.count || 0)));
   return (
     <div className="admin-page-content">
-      <div className="admin-page-intro">
-        <div><span className="admin-eyebrow">STORAGE ANALYTICS</span><h2>Storage analytics</h2><p>Metadata totals use MySQL; activity totals use recorded MongoDB events and may omit older events that were never logged.</p></div>
-      </div>
       <div className="admin-metric-grid admin-four-metrics">
         <MetricCard icon="database" label="Storage in results" value={formatBytes(data?.total_storage_bytes)} note="Matching MySQL metadata" tone="violet" />
         <MetricCard icon="files" label="Files in results" value={Number(data?.total_files || 0).toLocaleString()} note="Matching MySQL records" tone="blue" />
@@ -761,36 +858,30 @@ function StorageAnalyticsPage({ data }) {
           </div>)}
         </div> : <div className="admin-empty-inline"><p>No files match the selected filters.</p></div>}
       </section>
-      <MonitoringTable title="Storage by user" rows={users} columns={[["User", (row) => row.email], ["Storage", (row) => formatBytes(row.storage_bytes)], ["Bytes", (row) => Number(row.storage_bytes || 0).toLocaleString()]]} emptyMessage="No user storage records." />
+      <MonitoringTable title="Storage by user" rows={users} columns={[["User", (row) => row.email], ["Storage", (row) => formatBytes(row.storage_bytes)], ["Bytes", (row) => Number(row.storage_bytes || 0).toLocaleString()]]} emptyMessage="No user storage records." tableClassName="admin-user-storage-table" showRecordCount={false} />
       <MonitoringTable title={`Download report · ${Number(data?.failed_downloads || 0).toLocaleString()} failed`} rows={topDownloads} columns={[["File", (row) => row.file_name || "File unavailable"], ["Downloads", (row) => Number(row.downloads || 0).toLocaleString()]]} emptyMessage="No successful downloads match the selected filters." />
     </div>
   );
 }
 
-function SecurityMonitoringPage({ data }) {
+function SecurityMonitoringPage({ data, onInspect }) {
   const rows = data?.events || [];
   return (
     <div className="admin-page-content">
-      <div className="admin-page-intro">
-        <div><span className="admin-eyebrow">SECURITY MONITORING</span><h2>Security events</h2><p>Deduplicated suspicious-activity alerts from MongoDB.</p></div>
-      </div>
       <div className="admin-metric-grid admin-four-metrics">
         <MetricCard icon="shield" label="Security events" value={Number(data?.count || 0).toLocaleString()} note="Loaded alerts" tone="red" />
       </div>
-      <MonitoringTable title="Recent security alerts" rows={rows} columns={[["Event", (row) => row.event_type], ["Severity", (row) => row.severity], ["Status", (row) => row.status], ["Description", (row) => row.description], ["Time", (row) => formatDate(row.timestamp)]]} emptyMessage="No security events." />
+      <MonitoringTable title="Recent security alerts" rows={rows} columns={[["Event", (row) => row.event_type], ["Severity", (row) => row.severity], ["Status", (row) => row.status], ["Description", (row) => row.description], ["Time", (row) => formatDate(row.timestamp)], ["Details", (row) => <button type="button" className="admin-text-button" onClick={() => onInspect({ kind: "Security event", record: row })}>Inspect</button>]]} emptyMessage="No security events." />
     </div>
   );
 }
 
-function NotificationsPage({ data }) {
+function NotificationsPage({ data, onInspect }) {
   const rows = data?.notifications || [];
   return (
     <div className="admin-page-content">
-      <div className="admin-page-intro">
-        <div><span className="admin-eyebrow">NOTIFICATION MANAGEMENT</span><h2>Notifications</h2><p>Recent persisted notifications across TrustShare accounts.</p></div>
-      </div>
-      <MetricCard icon="activity" label="Unread notifications" value={Number(data?.unread_count || 0).toLocaleString()} note="Across accounts" tone="amber" />
-      <MonitoringTable title="Notification history" rows={rows} columns={[["User ID", (row) => row.user_id], ["Title", (row) => row.title], ["Message", (row) => row.message], ["Status", (row) => row.read ? "Read" : "Unread"], ["Time", (row) => formatDate(row.created_at)]]} emptyMessage="No notifications." />
+      <MetricCard icon="activity" label="Unread notifications" value={data?.unread_count == null ? "—" : Number(data.unread_count).toLocaleString()} note="Across accounts" tone="amber" />
+      <MonitoringTable title="Notification history" rows={rows} columns={[["User ID", (row) => row.user_id], ["Title", (row) => row.title], ["Message", (row) => row.message], ["Status", (row) => <span className={`admin-status-pill ${row.read ? "neutral" : "warning"}`}>{row.read ? "Read" : "Unread"}</span>], ["Time", (row) => formatDate(row.created_at)], ["Details", (row) => <button type="button" className="admin-text-button" onClick={() => onInspect({ kind: "Notification", record: row })}>Inspect</button>]]} emptyMessage="No notifications." />
     </div>
   );
 }
@@ -844,10 +935,13 @@ function SecureAdminDashboardContent() {
   const [error, setError] = useState("");
   const [denied, setDenied] = useState(false);
   const [selectedUser, setSelectedUser] = useState(null);
+  const [selectedRecord, setSelectedRecord] = useState(null);
   const [storageAnalytics, setStorageAnalytics] = useState(null);
   const [uploadEvents, setUploadEvents] = useState([]);
   const [securityEvents, setSecurityEvents] = useState(null);
   const [notifications, setNotifications] = useState(null);
+  const [dashboardSharesTotal, setDashboardSharesTotal] = useState(null);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const loadSequence = useRef(0);
 
   const refreshAuditActivity = useCallback(async () => {
@@ -909,20 +1003,22 @@ const load = useCallback(async () => {
     setAdmin(identity);
 
     if (section === "Dashboard") {
-      const [
-        overviewData,
-        securityData,
-        analyticsData,
-      ] = await Promise.all([
+      const [overviewResult, securityResult, analyticsResult, sharingResult] = await Promise.allSettled([
         getAdminOverview(),
         getAdminSecurityDashboard(7),
         getAdminFileAnalytics(),
+        getAdminSharingReports({ status: "active", limit: 1 }),
       ]);
       if (!isCurrent()) return;
 
-      setOverview(overviewData);
-      setSecurity(securityData);
-      setAnalytics(analyticsData);
+      const requiredResults = [overviewResult, securityResult, analyticsResult];
+      const failedRequiredResult = requiredResults.find((result) => result.status === "rejected");
+      if (failedRequiredResult) throw failedRequiredResult.reason;
+
+      setOverview(overviewResult.value);
+      setSecurity(securityResult.value);
+      setAnalytics(analyticsResult.value);
+      setDashboardSharesTotal(sharingResult.status === "fulfilled" ? sharingResult.value.total ?? null : null);
       void refreshAuditActivity();
     } else if (section === "User Management") {
       const result = await getAdminUsers({
@@ -1125,12 +1221,10 @@ const load = useCallback(async () => {
     .join("");
 
   const userColumns = [
-    ["Name", (row) => row.full_name || "Name not recorded"],
-    ["Email", (row) => row.email || "Email not recorded"],
-    ["Role", (row) => row.role || "Not recorded"],
-    ["Status", () => "Not tracked by current schema"],
-    ["Provider", (row) => row.auth_provider || "Not recorded"],
-    ["Storage", (row) => formatBytes(row.storage_used_bytes)],
+    ["Account", (row) => <span className="admin-record-identity"><i>{(row.full_name || row.email || "?").split(/[\s@.]+/).filter(Boolean).slice(0, 2).map((part) => part[0].toUpperCase()).join("")}</i><span><strong>{row.full_name || "Name not recorded"}</strong><small>{row.email || "Email not recorded"}</small></span></span>],
+    ["Role", (row) => <span className={`admin-role-badge is-${row.role || "unknown"}`}>{(row.role || "Not recorded").replaceAll("_", " ")}</span>],
+    ["Provider", (row) => <span className="admin-provider-badge">{row.auth_provider || "Not recorded"}</span>],
+    ["Storage", (row) => <span className="admin-storage-value"><Icon name="database" size={14}/>{formatBytes(row.storage_used_bytes)}</span>],
     ["Joined", (row) => formatDate(row.created_at)],
     [
       "Details",
@@ -1155,49 +1249,49 @@ const load = useCallback(async () => {
     ["Severity", (row) => row.severity || "Not recorded"],
     ["Details", (row) => row.details || row.activity_description || "Activity recorded"],
     ["Time", (row) => formatDate(row.created_at)],
+    ["Inspect", (row) => <button type="button" className="admin-text-button" onClick={() => setSelectedRecord({ kind: "Audit event", record: row })}>Details</button>],
   ];
 
   const fileColumns = [
-    ["File", (row) => row.name],
+    ["File", (row) => <span className="admin-record-identity"><i className="is-file"><Icon name="files" size={16}/></i><span><strong>{row.name || "File name not recorded"}</strong><small>{row.content_type || "Type not recorded"}</small></span></span>],
     [
       "Owner",
-      (row) => `${row.owner_name} (${row.owner_email})`,
+      (row) => <span className="admin-owner-cell"><i>{(row.owner_name || row.owner_email || "?").split(/[\s@.]+/).filter(Boolean).slice(0, 2).map((part) => part[0].toUpperCase()).join("")}</i><span>{row.owner_name || row.owner_email || "Owner not recorded"}</span></span>,
     ],
-    ["Type", (row) => row.content_type || "Not recorded"],
     ["Size", (row) => formatBytes(row.size_bytes)],
     ["Folder", (row) => row.folder_id ?? "Root"],
     ["Created", (row) => formatDate(row.created_at)],
+    ["Details", (row) => <button type="button" className="admin-text-button" onClick={() => setSelectedRecord({ kind: "File", record: row })}>Inspect</button>],
   ];
 
   const shareColumns = [
     [
       "Resource",
-      (row) => `${row.resource_name} (${row.kind})`,
+      (row) => <span className="admin-record-identity admin-share-resource"><i className="is-share"><Icon name={row.kind === "folder" ? "database" : "files"} size={18}/></i><span><strong>{row.resource_name || "Resource not recorded"}</strong></span></span>,
     ],
     [
       "Sender",
-      (row) => `${row.owner_name} (${row.owner_email})`,
+      (row) => <span className="admin-share-sender"><strong>{row.owner_name || row.owner_email || "Sender not recorded"}</strong>{row.owner_name && row.owner_email && <small>{row.owner_email}</small>}</span>,
     ],
     ["Recipient", (row) => row.recipient_email],
-    ["Permission", (row) => row.permission],
+    ["Permission", (row) => formatSharePermission(row.permission)],
     [
       "Share status",
       (row) => (
         <span
-          className={`admin-status-pill ${
-            row.status === "active" ? "good" : "bad"
-          }`}
+          className={`admin-status-pill ${row.status === "active" ? "good" : row.status === "expired" ? "warning" : row.status === "revoked" ? "bad" : "neutral"}`}
         >
-          {row.status}
+          {formatShareStatus(row.status)}
         </span>
       ),
     ],
-    ["Invitation", (row) => row.email_status || "Not applicable"],
+    ["Invitation", (row) => row.email_status ? <span className={`admin-status-pill ${row.email_status === "sent" ? "good" : row.email_status === "failed" ? "bad" : row.email_status === "uncertain" || row.email_status === "sending" ? "warning" : "neutral"}`}>{formatShareStatus(row.email_status.replaceAll("_", " "))}</span> : "Not applicable"],
     [
       "Expires",
-      (row) => row.expires_at ? formatDate(row.expires_at) : "No expiry",
+      (row) => formatShareDate(row.expires_at, "No expiry"),
     ],
-    ["Created", (row) => formatDate(row.created_at)],
+    ["Created", (row) => formatShareDate(row.created_at)],
+    ["Details", (row) => <button type="button" className="admin-text-button" onClick={() => setSelectedRecord({ kind: "Share", record: row })}>Inspect</button>],
   ];
 
   if (denied) {
@@ -1225,7 +1319,7 @@ const load = useCallback(async () => {
   }
 
   return (
-    <div className="admin-shell">
+    <div className={`admin-shell${sidebarCollapsed ? " is-sidebar-collapsed" : ""}`}>
       <aside className="admin-sidebar">
         <button
           type="button"
@@ -1246,28 +1340,42 @@ const load = useCallback(async () => {
           <small>PLATFORM ADMIN</small>
         </div>
 
+        <button
+          type="button"
+          className="admin-sidebar-toggle"
+          aria-label={sidebarCollapsed ? "Expand navigation" : "Collapse navigation"}
+          aria-pressed={sidebarCollapsed}
+          onClick={() => setSidebarCollapsed((collapsed) => !collapsed)}
+          title={sidebarCollapsed ? "Expand navigation" : "Collapse navigation"}
+        >
+          <Icon name="arrow" size={16} />
+        </button>
+
         <nav
           className="admin-navigation"
           aria-label="Super administrator navigation"
         >
-          {sections.map((item) => (
-            <button
-              type="button"
-              key={item.label}
-              className={`admin-nav-item${
-                section === item.label ? " active" : ""
-              }`}
-              onClick={() => navigateSection(item.label)}
-              aria-current={
-                section === item.label ? "page" : undefined
-              }
-            >
-              <Icon name={item.icon} />
-              <span>{item.label}</span>
-              {section === item.label && <i />}
-            </button>
+          {sectionGroups.map((group) => (
+            <div className="admin-nav-group" key={group}>
+              <span className="admin-nav-group-label">{group}</span>
+              {sections.filter((item) => item.group === group).map((item) => (
+                <button
+                  type="button"
+                  key={item.label}
+                  className={`admin-nav-item${section === item.label ? " active" : ""}`}
+                  onClick={() => navigateSection(item.label)}
+                  aria-current={section === item.label ? "page" : undefined}
+                  aria-label={item.label}
+                  title={sidebarCollapsed ? item.label : undefined}
+                >
+                  <Icon name={item.icon} />
+                  <span>{item.label}</span>
+                  {section === item.label && <i />}
+                </button>
+              ))}
+            </div>
           ))}
-          <button type="button" className="admin-nav-item" onClick={() => navigate("/dashboard")}>
+          <button type="button" className="admin-nav-item" title={sidebarCollapsed ? "My workspace" : undefined} onClick={() => navigate("/dashboard")}>
             <Icon name="arrow" />
             <span>My workspace</span>
           </button>
@@ -1291,316 +1399,343 @@ const load = useCallback(async () => {
       </aside>
 
       <main className="admin-main">
-        <header className="admin-topbar">
-          <div className="admin-heading-copy">
-            <span className="admin-eyebrow">
-              TRUSTSHARE / SUPER ADMIN
-            </span>
-            <h1>
-              {section === "Dashboard"
-                ? "Platform overview"
-                : section}
-            </h1>
-            <p>
-              {section === "Dashboard"
-                ? `Good to see you, ${
-                    admin?.full_name || "Administrator"
-                  }. Here is your platform at a glance.`
-                : "Review and manage TrustShare platform operations."}
-            </p>
-          </div>
+        <header className={`admin-topbar ${section === "Analytics" ? "admin-analytics-topbar" : ""}`}>
+  <div className="admin-heading-copy">
+    {section !== "Analytics" && (
+      <nav className="admin-breadcrumbs" aria-label="Breadcrumb">
+        <span>Control center</span>
+        <i aria-hidden="true">/</i>
+        <strong>{section === "Sharing Reports" ? "Share Management" : section}</strong>
+      </nav>
+    )}
 
-          <div className="admin-topbar-controls">
-            {[
-              "User Management",
-              "File Management",
-              "Sharing Reports",
-              "Activity Logs",
-            ].includes(section) && (
-              <form
-                className="admin-search"
-                onSubmit={(event) => {
-                  event.preventDefault();
-                  setOffset(0);
-                  setSearch(searchDraft.trim());
-                }}
-              >
-                <label htmlFor="admin-record-search">
-                  Search{" "}
-                  {section === "User Management"
-                    ? "users"
-                    : section === "File Management"
-                      ? "files and owners"
-                      : section === "Sharing Reports"
-                        ? "shares, resources, and recipients"
-                        : "audit events"}
-                </label>
-                <input
-                  id="admin-record-search"
-                  value={searchDraft}
-                  onChange={(event) =>
-                    setSearchDraft(event.target.value)
-                  }
-                  placeholder={
-                    section === "User Management"
-                      ? "Name or email"
-                      : section === "File Management"
-                        ? "File name or owner"
-                        : section === "Sharing Reports"
-                          ? "Resource or recipient"
-                          : "Event, email, or details"
-                  }
-                />
-                <button type="submit" aria-label="Search records">
-                  <Icon name="users" size={16} />
-                </button>
-              </form>
-            )}
+    <span className="admin-eyebrow">
+      TRUSTSHARE / SUPER ADMIN
+    </span>
 
-            {section === "User Management" && (
-              <select
-                aria-label="Filter users by role"
-                value={userRole}
-                onChange={(event) => {
-                  setOffset(0);
-                  setUserRole(event.target.value);
-                }}
-              >
-                <option value="">All roles</option>
-                <option value="user">User</option>
-                <option value="admin">Administrator</option>
-                <option value="super_admin">Super administrator</option>
-              </select>
-            )}
+    <h1>
+      {section === "Dashboard"
+        ? "Platform overview"
+        : section === "Sharing Reports"
+          ? "Share Management"
+          : section}
+    </h1>
 
-            {section === "Sharing Reports" && (
-              <select
-                aria-label="Filter share status"
-                value={shareStatus}
-                onChange={(event) => {
-                  setOffset(0);
-                  setShareStatus(event.target.value);
-                }}
-              >
-                <option value="">All statuses</option>
-                <option value="active">Active shares</option>
-                <option value="expired">Expired</option>
-                <option value="revoked">Revoked</option>
-              </select>
-            )}
+  </div>
 
-            {["Activity Logs", "Analytics"].includes(section) && (
-              <select
-                aria-label="Filter activity type"
-                value={auditType}
-                onChange={(event) => {
-                  setOffset(0);
-                  setAuditType(event.target.value);
-                }}
-              >
-                <option value="">All events</option>
-                {[
-                  "registration_success",
-                  "login_success",
-                  "file_upload_success",
-                  "file_download_success",
-                  "file_download_failed",
-                  "file_delete_success",
-                  "file_share_created",
-                  "file_share_revoked",
-                  "share_email_sending",
-                  "share_email_sent",
-                  "share_email_failed",
-                  "folder_created",
-                  "folder_deleted",
-                  "folder_renamed",
-                  "folder_access_granted",
-                  "folder_access_changed",
-                  "folder_access_revoked",
-                  "login_failed",
-                  "login_blocked",
-                  "unauthorized_access",
-                ].map((type) => (
-                  <option key={type} value={type}>
-                    {eventTitle(type)}
-                  </option>
-                ))}
-              </select>
-            )}
+  <div className="admin-topbar-controls">
+    <button
+      className="admin-notification-link"
+      type="button"
+      onClick={() => navigateSection("Notifications")}
+      aria-label="Open notifications"
+      title="Notifications"
+    >
+      <Icon name="activity" size={17} />
+    </button>
 
-            {["Activity Logs", "Sharing Reports", "Analytics", "Security Monitoring", "Storage Analytics"].includes(section) && (
-              <>
-                <input
-                  aria-label="Filter by user ID"
-                  type="number"
-                  min="1"
-                  placeholder="User ID"
-                  value={filterUserId}
-                  onChange={(event) => {
-                    setOffset(0);
-                    setFilterUserId(event.target.value);
-                  }}
-                />
-                <input
-                  aria-label="Filter start date"
-                  type="date"
-                  value={startDate}
-                  onChange={(event) => {
-                    setOffset(0);
-                    setStartDate(event.target.value);
-                  }}
-                />
-                <input
-                  aria-label="Filter end date"
-                  type="date"
-                  value={endDate}
-                  onChange={(event) => {
-                    setOffset(0);
-                    setEndDate(event.target.value);
-                  }}
-                />
-              </>
-            )}
+    {[
+      "User Management",
+      "File Management",
+      "Sharing Reports",
+      "Activity Logs",
+    ].includes(section) && (
+      <form
+        className="admin-search"
+        onSubmit={(event) => {
+          event.preventDefault();
+          setOffset(0);
+          setSearch(searchDraft.trim());
+        }}
+      >
+        <input
+          id="admin-record-search"
+          aria-label={
+            section === "User Management"
+              ? "Search users"
+              : section === "File Management"
+                ? "Search files and owners"
+                : section === "Sharing Reports"
+                  ? "Search shares, resources, and recipients"
+                  : "Search audit events"
+          }
+          value={searchDraft}
+          onChange={(event) =>
+            setSearchDraft(event.target.value)
+          }
+          placeholder={
+            section === "User Management"
+              ? "Name or email"
+              : section === "File Management"
+                ? "File name or owner"
+                : section === "Sharing Reports"
+                  ? "Resource or recipient"
+                  : "Event, email, or details"
+          }
+        />
 
-            {["Activity Logs", "Analytics"].includes(section) && (
-              <select
-                aria-label="Filter activity status"
-                value={filterStatus}
-                onChange={(event) => {
-                  setOffset(0);
-                  setFilterStatus(event.target.value);
-                }}
-              >
-                <option value="">All statuses</option>
-                <option value="success">Success</option>
-                <option value="failed">Failed</option>
-                <option value="warning">Warning</option>
-              </select>
-            )}
+        <button type="submit" aria-label="Search records">
+          <Icon name="users" size={16} />
+        </button>
+      </form>
+    )}
 
-            {section === "Sharing Reports" && (
-              <select
-                aria-label="Filter sharing resource type"
-                value={shareKind}
-                onChange={(event) => {
-                  setOffset(0);
-                  setShareKind(event.target.value);
-                }}
-              >
-                <option value="">All resources</option>
-                <option value="file">Files</option>
-                <option value="folder">Folders</option>
-              </select>
-            )}
+    {section === "User Management" && (
+      <select
+        aria-label="Filter users by role"
+        value={userRole}
+        onChange={(event) => {
+          setOffset(0);
+          setUserRole(event.target.value);
+        }}
+      >
+        <option value="">All roles</option>
+        <option value="user">User</option>
+        <option value="admin">Administrator</option>
+        <option value="super_admin">Super administrator</option>
+      </select>
+    )}
 
-            {section === "Storage Analytics" && (
-              <>
-                <select aria-label="Filter sharing status" value={analyticsShareStatus} onChange={(event) => setAnalyticsShareStatus(event.target.value)}>
-                  <option value="">All link statuses</option>
-                  <option value="active">Active</option>
-                  <option value="expired">Expired</option>
-                  <option value="revoked">Revoked</option>
-                </select>
-                <select aria-label="Filter files by type" value={fileType} onChange={(event) => setFileType(event.target.value)}>
-                  <option value="">All file types</option>
-                  <option value="application/pdf">PDF</option>
-                  <option value="text/plain">Text</option>
-                  <option value="image/png">PNG image</option>
-                  <option value="image/jpeg">JPEG image</option>
-                  <option value="application/zip">ZIP archive</option>
-                </select>
-              </>
-            )}
+    {section === "Sharing Reports" && (
+      <select
+        aria-label="Filter share status"
+        value={shareStatus}
+        onChange={(event) => {
+          setOffset(0);
+          setShareStatus(event.target.value);
+        }}
+      >
+        <option value="">All statuses</option>
+        <option value="active">Active shares</option>
+        <option value="expired">Expired</option>
+        <option value="revoked">Revoked</option>
+      </select>
+    )}
 
-            {section === "Security Monitoring" && (
-              <select
-                aria-label="Filter security severity"
-                value={filterSeverity}
-                onChange={(event) => {
-                  setOffset(0);
-                  setFilterSeverity(event.target.value);
-                }}
-              >
-                <option value="">All severities</option>
-                <option value="Low">Low</option>
-                <option value="Medium">Medium</option>
-                <option value="High">High</option>
-              </select>
-            )}
+    {section === "Activity Logs" && (
+      <select
+        aria-label="Filter activity type"
+        value={auditType}
+        onChange={(event) => {
+          setOffset(0);
+          setAuditType(event.target.value);
+        }}
+      >
+        <option value="">All events</option>
+        {[
+          "registration_success",
+          "login_success",
+          "file_upload_success",
+          "file_download_success",
+          "file_download_failed",
+          "file_delete_success",
+          "file_share_created",
+          "file_share_revoked",
+          "share_email_sending",
+          "share_email_sent",
+          "share_email_failed",
+          "folder_created",
+          "folder_deleted",
+          "folder_renamed",
+          "folder_access_granted",
+          "folder_access_changed",
+          "folder_access_revoked",
+          "login_failed",
+          "login_blocked",
+          "unauthorized_access",
+        ].map((type) => (
+          <option key={type} value={type}>
+            {eventTitle(type)}
+          </option>
+        ))}
+      </select>
+    )}
 
-            {section === "Security Dashboard" && (
-              <div className="admin-date-controls">
-                <select
-                  aria-label="Security date range"
-                  value={customRange ? "custom" : days}
-                  onChange={(event) => {
-                    if (event.target.value === "custom") {
-                      setCustomRange(true);
-                    } else {
-                      setCustomRange(false);
-                      setDays(Number(event.target.value));
-                    }
-                  }}
-                >
-                  <option value={7}>Last 7 days</option>
-                  <option value={30}>Last 30 days</option>
-                  <option value={90}>Last 90 days</option>
-                  <option value={365}>Last year</option>
-                  <option value="custom">Custom range</option>
-                </select>
+    {[
+      "Activity Logs",
+      "Sharing Reports",
+      "Security Monitoring",
+      "Storage Analytics",
+    ].includes(section) && (
+      <>
+        <input
+          aria-label="Filter by user ID"
+          type="number"
+          min="1"
+          placeholder="User ID"
+          value={filterUserId}
+          onChange={(event) => {
+            setOffset(0);
+            setFilterUserId(event.target.value);
+          }}
+        />
 
-                {customRange && (
-                  <>
-                    <input
-                      aria-label="Start date"
-                      type="date"
-                      value={startDate}
-                      onChange={(event) =>
-                        setStartDate(event.target.value)
-                      }
-                    />
-                    <input
-                      aria-label="End date"
-                      type="date"
-                      value={endDate}
-                      onChange={(event) =>
-                        setEndDate(event.target.value)
-                      }
-                    />
-                  </>
-                )}
-              </div>
-            )}
+        <input
+          aria-label="Filter start date"
+          type="date"
+          value={startDate}
+          onChange={(event) => {
+            setOffset(0);
+            setStartDate(event.target.value);
+          }}
+        />
 
-            <details className="admin-profile">
-              <summary>
-                <span className="admin-user-avatar">{initials}</span>
-                <span>
-                  <strong>
-                    {admin?.full_name || "Administrator"}
-                  </strong>
-                  <small>Super administrator</small>
-                </span>
-              </summary>
-              <div className="admin-profile-menu">
-                <span>{admin?.email || "Administrator account"}</span>
-                <button type="button" onClick={signOut}>
-                  <Icon name="logout" size={15} /> Sign out
-                </button>
-              </div>
-            </details>
+        <input
+          aria-label="Filter end date"
+          type="date"
+          value={endDate}
+          onChange={(event) => {
+            setOffset(0);
+            setEndDate(event.target.value);
+          }}
+        />
+      </>
+    )}
 
-            <button
-              className="admin-refresh"
-              type="button"
-              onClick={load}
-              disabled={loading}
-            >
-              <Icon name="refresh" size={15} />
-              {loading ? "Refreshing" : "Refresh"}
-            </button>
-          </div>
-        </header>
+    {section === "Activity Logs" && (
+      <select
+        aria-label="Filter activity status"
+        value={filterStatus}
+        onChange={(event) => {
+          setOffset(0);
+          setFilterStatus(event.target.value);
+        }}
+      >
+        <option value="">All statuses</option>
+        <option value="success">Success</option>
+        <option value="failed">Failed</option>
+        <option value="warning">Warning</option>
+      </select>
+    )}
+
+    {section === "Sharing Reports" && (
+      <select
+        aria-label="Filter sharing resource type"
+        value={shareKind}
+        onChange={(event) => {
+          setOffset(0);
+          setShareKind(event.target.value);
+        }}
+      >
+        <option value="">All resources</option>
+        <option value="file">Files</option>
+        <option value="folder">Folders</option>
+      </select>
+    )}
+
+    {section === "Storage Analytics" && (
+      <>
+        <select
+          aria-label="Filter sharing status"
+          value={analyticsShareStatus}
+          onChange={(event) => setAnalyticsShareStatus(event.target.value)}
+        >
+          <option value="">All link statuses</option>
+          <option value="active">Active</option>
+          <option value="expired">Expired</option>
+          <option value="revoked">Revoked</option>
+        </select>
+
+        <select
+          aria-label="Filter files by type"
+          value={fileType}
+          onChange={(event) => setFileType(event.target.value)}
+        >
+          <option value="">All file types</option>
+          <option value="application/pdf">PDF</option>
+          <option value="text/plain">Text</option>
+          <option value="image/png">PNG image</option>
+          <option value="image/jpeg">JPEG image</option>
+          <option value="application/zip">ZIP archive</option>
+        </select>
+      </>
+    )}
+
+    {section === "Security Monitoring" && (
+      <select
+        aria-label="Filter security severity"
+        value={filterSeverity}
+        onChange={(event) => {
+          setOffset(0);
+          setFilterSeverity(event.target.value);
+        }}
+      >
+        <option value="">All severities</option>
+        <option value="Low">Low</option>
+        <option value="Medium">Medium</option>
+        <option value="High">High</option>
+      </select>
+    )}
+
+    {section === "Security Dashboard" && (
+      <div className="admin-date-controls">
+        <select
+          aria-label="Security date range"
+          value={customRange ? "custom" : days}
+          onChange={(event) => {
+            if (event.target.value === "custom") {
+              setCustomRange(true);
+            } else {
+              setCustomRange(false);
+              setDays(Number(event.target.value));
+            }
+          }}
+        >
+          <option value={7}>Last 7 days</option>
+          <option value={30}>Last 30 days</option>
+          <option value={90}>Last 90 days</option>
+          <option value={365}>Last year</option>
+          <option value="custom">Custom range</option>
+        </select>
+
+        {customRange && (
+          <>
+            <input
+              aria-label="Start date"
+              type="date"
+              value={startDate}
+              onChange={(event) => setStartDate(event.target.value)}
+            />
+
+            <input
+              aria-label="End date"
+              type="date"
+              value={endDate}
+              onChange={(event) => setEndDate(event.target.value)}
+            />
+          </>
+        )}
+      </div>
+    )}
+
+    <details className="admin-profile">
+      <summary>
+        <span className="admin-user-avatar">{initials}</span>
+        <span>
+          <strong>{admin?.full_name || "Administrator"}</strong>
+          <small>Super administrator</small>
+        </span>
+      </summary>
+
+      <div className="admin-profile-menu">
+        <span>{admin?.email || "Administrator account"}</span>
+        <button type="button" onClick={signOut}>
+          <Icon name="logout" size={15} /> Sign out
+        </button>
+      </div>
+    </details>
+
+    <button
+      className="admin-refresh"
+      type="button"
+      onClick={load}
+      disabled={loading}
+    >
+      <Icon name="refresh" size={15} />
+      {loading ? "Refreshing" : "Refresh"}
+    </button>
+  </div>
+</header>
 
         {error && (
           <div className="admin-error" role="alert">
@@ -1642,6 +1777,7 @@ const load = useCallback(async () => {
               activityError={activityError}
               onRefreshActivity={refreshAuditActivity}
               onNavigate={navigateSection}
+              activeShares={dashboardSharesTotal}
             />
           )}
 
@@ -1649,7 +1785,7 @@ const load = useCallback(async () => {
           <div className="admin-page-content">
             <TablePage
               title="User management"
-              description="Registered TrustShare accounts and their current storage use."
+              tableTitle="User accounts"
               rows={users}
               columns={userColumns}
               empty={
@@ -1672,19 +1808,6 @@ const load = useCallback(async () => {
           section === "File Management" &&
           analytics && (
             <div className="admin-page-content">
-              <div className="admin-page-intro">
-                <div>
-                  <span className="admin-eyebrow">
-                    PLATFORM RECORDS
-                  </span>
-                  <h2>File management</h2>
-                  <p>
-                    Current file totals and recorded file activity from
-                    TrustShare services.
-                  </p>
-                </div>
-              </div>
-
               <div className="admin-metric-grid admin-four-metrics">
                 <MetricCard
                   icon="files"
@@ -1719,6 +1842,8 @@ const load = useCallback(async () => {
                 title="Saved file records"
                 rows={files}
                 columns={fileColumns}
+                showRecordCount={false}
+                tableClassName="admin-file-table"
                 emptyMessage={
                   search
                     ? "No file records match this search."
@@ -1746,19 +1871,6 @@ const load = useCallback(async () => {
 
         {!loading && !error && section === "Analytics" && analytics && (
           <div className="admin-page-content">
-            <div className="admin-page-intro">
-              <div>
-                <span className="admin-eyebrow">
-                  PLATFORM ANALYTICS
-                </span>
-                <h2>File activity</h2>
-                <p>
-                  Current platform totals with recorded historical
-                  operations.
-                </p>
-              </div>
-            </div>
-
             <div className="admin-metric-grid admin-four-metrics">
               <MetricCard
                 icon="files"
@@ -1790,37 +1902,18 @@ const load = useCallback(async () => {
               />
             </div>
 
-            <section className="admin-card admin-note-card">
-              <Icon name="chart" size={18} />
-              <p>
-                Historical comparisons are not available for these
-                all-time event totals, so no trends are inferred.
-              </p>
-            </section>
             <MonitoringTable title={`${auditType ? eventTitle(auditType) : "Upload"} report`} rows={uploadEvents} columns={[["User", (row) => row.user_id ?? "Not recorded"], ["File ID", (row) => row.file_id ?? "Not recorded"], ["Details", (row) => row.details || row.activity_description || "Activity recorded"], ["Date", (row) => formatDate(row.created_at)]]} emptyMessage="No matching activity records match the selected filters." />
           </div>
         )}
 
         {!loading && !error && section === "Sharing Reports" && (
           <div className="admin-page-content">
-            <div className="admin-page-intro">
-              <div>
-                <span className="admin-eyebrow">
-                  SHARING OVERSIGHT
-                </span>
-                <h2>Sharing reports</h2>
-                <p>
-                  Current file and folder share records, with stored
-                  invitation and access status.{" "}
-                  {sharesTotal.toLocaleString()} matching records.
-                </p>
-              </div>
-            </div>
-
             <DataTable
               title="Share records"
               rows={sharingReports}
               columns={shareColumns}
+              showRecordCount={false}
+              tableClassName="admin-sharing-table"
               emptyMessage="No matching share records are stored."
               rowKey={(row) => `${row.kind}-${row.id}`}
             />
@@ -1839,7 +1932,6 @@ const load = useCallback(async () => {
             <TablePage
               title="Activity logs"
               tableTitle=""
-              description={`Recent security and platform events. ${auditEvents.length} events loaded.`}
               rows={auditEvents}
               columns={eventColumns}
               empty={
@@ -1896,16 +1988,6 @@ const load = useCallback(async () => {
           systemHealth && (
             <div className="admin-page-content">
               <div className="admin-page-intro">
-                <div>
-                  <span className="admin-eyebrow">
-                    SERVICE HEALTH
-                  </span>
-                  <h2>System monitoring</h2>
-                  <p>
-                    Live connectivity checks from the protected admin
-                    API.
-                  </p>
-                </div>
                 <span className="admin-period-chip">
                   Checked {formatDate(systemHealth.checked_at)}
                 </span>
@@ -1948,22 +2030,15 @@ const load = useCallback(async () => {
         )}
 
         {!loading && !error && section === "Security Monitoring" && (
-          <SecurityMonitoringPage data={securityEvents} />
+          <SecurityMonitoringPage data={securityEvents} onInspect={setSelectedRecord} />
         )}
 
         {!loading && !error && section === "Notifications" && (
-          <NotificationsPage data={notifications} />
+          <NotificationsPage data={notifications} onInspect={setSelectedRecord} />
         )}
 
         {!loading && !error && section === "Not Found" && (
           <div className="admin-page-content">
-            <div className="admin-page-intro">
-              <div>
-                <span className="admin-eyebrow">SUPER ADMIN</span>
-                <h2>Page not found</h2>
-                <p>This administrator route is not registered.</p>
-              </div>
-            </div>
             <button
               className="admin-primary"
               type="button"
@@ -2021,6 +2096,15 @@ const load = useCallback(async () => {
             </section>
           </div>
         )}
+
+        {selectedRecord && (
+          <AdminRecordDrawer
+            kind={selectedRecord.kind}
+            record={selectedRecord.record}
+            onClose={() => setSelectedRecord(null)}
+          />
+        )}
+
       </main>
     </div>
   );

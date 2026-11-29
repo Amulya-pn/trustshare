@@ -1,3 +1,4 @@
+import json
 import logging
 import os
 import re
@@ -7,7 +8,7 @@ from datetime import date, datetime, time, timedelta, timezone
 
 from pymongo.errors import DuplicateKeyError
 
-from app.database import mongo_db
+from app.database import mongo_db, mysql_engine, redis_client
 
 
 activity_logger = logging.getLogger("trustshare.activity")
@@ -259,6 +260,8 @@ def create_notification(
     *,
     dedupe_key: str | None = None,
 ) -> bool:
+    if not _notification_enabled(user_id, notification_type):
+        return False
     document = {
         "notification_id": secrets.token_urlsafe(18),
         "user_id": user_id,
@@ -285,6 +288,37 @@ def create_notification(
     except Exception as exc:
         activity_logger.warning("Notification could not be recorded: error=%s", type(exc).__name__)
         return False
+
+
+def _notification_enabled(user_id: int, notification_type: str) -> bool:
+    """Apply optional in-app preferences; security alerts remain mandatory."""
+    if notification_type in {"security_alert", "expired_link_access", "revoked_link_access"}:
+        return True
+    if notification_type in {"share_expiring", "folder_share_expiring", "share_expiry_reminder"}:
+        preference = "expirations"
+    elif notification_type in {"shared_file_download", "file_activity", "collaboration_update"}:
+        preference = "collaboration"
+    elif notification_type.startswith(("file_share", "folder_share", "folder_access", "file_shared", "folder_shared")):
+        preference = "sharing"
+    else:
+        return True
+    cache_key = f"user-notification-preferences:{user_id}"
+    try:
+        cached = redis_client.get(cache_key)
+        if cached:
+            settings = json.loads(cached)
+        else:
+            from sqlalchemy.orm import Session
+            from app.models import UserPreference
+
+            with Session(mysql_engine) as db:
+                row = db.query(UserPreference).filter(UserPreference.user_id == user_id).first()
+                settings = json.loads(row.preferences_json) if row else {}
+            redis_client.setex(cache_key, 300, json.dumps(settings, separators=(",", ":")))
+        return settings.get("notifications", {}).get("in_app", {}).get(preference, True) is not False
+    except Exception as exc:
+        activity_logger.warning("Notification preferences unavailable: error=%s", type(exc).__name__)
+        return True
 
 
 def create_expiry_reminders(db, *, now: datetime | None = None) -> int:

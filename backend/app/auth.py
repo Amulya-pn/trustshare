@@ -3,6 +3,7 @@ import os
 import hmac
 import hashlib
 from datetime import datetime, timedelta, timezone
+from uuid import uuid4
 
 from authlib.integrations.starlette_client import OAuth
 from fastapi import Depends, HTTPException, Request, status
@@ -14,7 +15,7 @@ from pwdlib.exceptions import UnknownHashError
 from app.database import mysql_engine
 from app.activity import record_activity
 from app.rate_limit import client_address
-from app.models import User
+from app.models import AuthSession, User
 from sqlalchemy.orm import Session, sessionmaker
 
 
@@ -69,7 +70,7 @@ def verify_password(password: str, hashed_password: str) -> bool:
         return False
 
 
-def create_access_token(user: User) -> str:
+def create_access_token(user: User, session_id: str | None = None) -> str:
     expires_at = datetime.now(timezone.utc) + timedelta(
         minutes=TOKEN_MINUTES
     )
@@ -79,8 +80,11 @@ def create_access_token(user: User) -> str:
         "email": user.email,
         "role": effective_role(user),
         "password_version": _password_version(user),
+        "session_version": int(getattr(user, "session_version", 0) or 0),
         "exp": expires_at,
     }
+    if session_id:
+        payload["sid"] = session_id
 
     return jwt.encode(
         payload,
@@ -176,6 +180,13 @@ def get_current_user(
             detail="Account not found.",
         )
 
+    token_session_version = payload.get("session_version")
+    current_session_version = int(getattr(user, "session_version", 0) or 0)
+    if (token_session_version is None and current_session_version != 0) or (
+        token_session_version is not None and int(token_session_version) != current_session_version
+    ):
+        raise HTTPException(status_code=401, detail="This session is no longer active. Please sign in again.", headers={"WWW-Authenticate": "Bearer"})
+
     token_password_version = payload.get("password_version")
     if not token_password_version or not hmac.compare_digest(
         token_password_version,
@@ -186,6 +197,24 @@ def get_current_user(
             detail="This authentication token is no longer valid.",
             headers={"WWW-Authenticate": "Bearer"},
         )
+
+    session_id = payload.get("sid")
+    if session_id:
+        auth_session = db.query(AuthSession).filter(
+            AuthSession.session_id == session_id,
+            AuthSession.user_id == user.id,
+        ).first()
+        now = datetime.now(timezone.utc).replace(tzinfo=None)
+        if auth_session is None or auth_session.revoked_at is not None or auth_session.expires_at <= now:
+            raise HTTPException(
+                status_code=401,
+                detail="This session is no longer active. Please sign in again.",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+        user._session_id = session_id
+        if auth_session.last_active_at < now - timedelta(minutes=5):
+            auth_session.last_active_at = now
+            db.commit()
 
     return user
 

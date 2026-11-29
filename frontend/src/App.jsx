@@ -36,10 +36,19 @@ import {
   verifyAccountPasswordRecoveryCode,
   resetAccountPassword,
   uploadFile,
+  listFileVersions,
+  uploadFileVersion,
+  downloadFileVersion,
+  restoreFileVersion,
   downloadFile,
   deleteFile,
+  listTrash,
+  restoreTrashedFile,
+  permanentlyDeleteTrashedFile,
+  emptyTrash,
   moveFile,
   getStorageSummary,
+  getAccountSettings,
   listFavorites,
   addFileFavorite,
   removeFileFavorite,
@@ -74,6 +83,7 @@ import {
 import "./App.css";
 import AdminDashboard from "./admindashboard";
 import { FileAnalyticsPage, StoragePage, UserSecurityPage } from "./WorkspaceInsights";
+import UserSettingsPage from "./UserSettings";
 import "./redesign.css";
 import "./trustshare-theme.css";
 import "./auth-prototype.css";
@@ -1683,6 +1693,149 @@ function SvgIcon({ name, className }) {
   return <svg className={className} viewBox="0 0 24 24" width="1em" height="1em" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">{SIDEBAR_ICONS[name] || SIDEBAR_ICONS.shield}</svg>;
 }
 
+function TrashConfirmationDialog({ dialog, busy, onCancel, onConfirm }) {
+  const dialogRef = useRef(null);
+  const cancelRef = useRef(null);
+  useEffect(() => {
+    const previouslyFocused = document.activeElement;
+    cancelRef.current?.focus();
+    const onKeyDown = (event) => {
+      if (event.key === "Escape" && !busy) {
+        event.preventDefault();
+        onCancel();
+      } else if (event.key === "Tab") {
+        const controls = [...(dialogRef.current?.querySelectorAll('button:not(:disabled)') || [])];
+        if (!controls.length) return;
+        const first = controls[0];
+        const last = controls[controls.length - 1];
+        if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last.focus(); }
+        else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first.focus(); }
+      }
+    };
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("keydown", onKeyDown);
+      if (previouslyFocused?.isConnected) previouslyFocused.focus();
+    };
+  }, [busy, onCancel]);
+  const empty = dialog.kind === "empty";
+  return <div className="ts-dialog-backdrop trash-dialog-backdrop">
+    <section className="ts-dialog trash-confirmation" role="alertdialog" aria-modal="true" aria-labelledby="trash-dialog-title" aria-describedby="trash-dialog-description" ref={dialogRef} tabIndex={-1}>
+      <div className="ts-dialog-icon trash-dialog-icon"><SvgIcon name="trash" /></div>
+      <span className="ts-dialog-eyebrow">PERMANENT ACTION</span>
+      <h2 id="trash-dialog-title">{empty ? "Empty Trash?" : "Delete permanently?"}</h2>
+      <p id="trash-dialog-description">{empty ? <>This will permanently delete <strong>{dialog.count} {dialog.count === 1 ? "file" : "files"}</strong> in Trash. This action cannot be undone.</> : <>Permanently delete <strong>{dialog.item?.original_name || "this file"}</strong>? The encrypted file and its stored content will be removed.</>}</p>
+      <div className="ts-dialog-actions">
+        <button type="button" className="ts-dialog-cancel" onClick={onCancel} disabled={busy} ref={cancelRef}>Cancel</button>
+        <button type="button" className="ts-dialog-confirm trash-dialog-delete" onClick={onConfirm} disabled={busy}>{busy ? "Deleting…" : empty ? "Empty Trash" : "Delete permanently"}</button>
+      </div>
+    </section>
+  </div>;
+}
+
+function TrashToast({ notice, onDismiss }) {
+  useEffect(() => {
+    if (!notice) return undefined;
+    const timeout = window.setTimeout(onDismiss, 5000);
+    return () => window.clearTimeout(timeout);
+  }, [notice, onDismiss]);
+
+  if (!notice) return null;
+  const isError = notice.kind === "error";
+  return <div className="ts-toast-container trash-toast-container" aria-live={isError ? "assertive" : "polite"}>
+    <div className={`ts-toast trash-toast ${isError ? "ts-toast-error" : "ts-toast-success"}`} role={isError ? "alert" : "status"}>
+      <span className="ts-toast-icon" aria-hidden="true">{isError ? "!" : "✓"}</span>
+      <div className="ts-toast-copy"><strong>{isError ? "Trash action failed" : "Trash updated"}</strong><span>{notice.message}</span></div>
+      <button type="button" className="trash-toast-dismiss" onClick={onDismiss} aria-label="Dismiss notification">×</button>
+    </div>
+  </div>;
+}
+
+function FileVersionsDialog({ file, onClose, getAccess, onUpdated, formatSize }) {
+  const [versions, setVersions] = useState([]);
+  const [loading, setLoading] = useState(true);
+  const [busy, setBusy] = useState("");
+  const [error, setError] = useState("");
+  const inputRef = useRef(null);
+  const refresh = useCallback(async () => {
+    setLoading(true);
+    setError("");
+    try { setVersions(await listFileVersions(file.id)); }
+    catch (err) { setError(getApiErrorMessage(err) || "Could not load version history."); }
+    finally { setLoading(false); }
+  }, [file.id]);
+  useEffect(() => {
+    let active = true;
+    listFileVersions(file.id).then((rows) => { if (active) setVersions(rows); })
+      .catch((err) => { if (active) setError(getApiErrorMessage(err) || "Could not load version history."); })
+      .finally(() => { if (active) setLoading(false); });
+    return () => { active = false; };
+  }, [file.id]);
+  useEffect(() => {
+    const onKeyDown = (event) => { if (event.key === "Escape" && !busy) onClose(); };
+    document.addEventListener("keydown", onKeyDown);
+    return () => document.removeEventListener("keydown", onKeyDown);
+  }, [busy, onClose]);
+  async function upload(event) {
+    const selected = event.target.files?.[0];
+    if (!selected) return;
+    setBusy("upload"); setError("");
+    try {
+      const credentials = await getAccess(file);
+      if (!credentials) return;
+      await uploadFileVersion(file.id, selected, credentials.password, null, credentials.folderUnlockToken);
+      await refresh(); await onUpdated(credentials);
+    } catch (err) { setError(getApiErrorMessage(err) || "Could not upload this version."); }
+    finally { setBusy(""); event.target.value = ""; }
+  }
+  async function download(version) {
+    setBusy(`download:${version.id}`); setError("");
+    try {
+      const credentials = await getAccess(file);
+      if (!credentials) return;
+      const response = version.is_current
+        ? await downloadFile(file.id, credentials.password, credentials.folderUnlockToken)
+        : await downloadFileVersion(file.id, version.id, credentials.password, credentials.folderUnlockToken);
+      const url = URL.createObjectURL(response.data);
+      const anchor = document.createElement("a"); anchor.href = url; anchor.download = version.original_name; anchor.click();
+      URL.revokeObjectURL(url);
+    } catch (err) { setError(getApiErrorMessage(err) || "Could not download this version."); }
+    finally { setBusy(""); }
+  }
+  async function restore(version) {
+    setBusy(`restore:${version.id}`); setError("");
+    try { const credentials = await getAccess(file); if (!credentials) return; await restoreFileVersion(file.id, version.id, credentials.folderUnlockToken); await refresh(); await onUpdated(credentials); }
+    catch (err) { setError(getApiErrorMessage(err) || "Could not restore this version."); }
+    finally { setBusy(""); }
+  }
+  return <div className="preview-modal-backdrop version-dialog-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget && !busy) onClose(); }}>
+    <section className="version-dialog" role="dialog" aria-modal="true" aria-labelledby="file-versions-title">
+      <header className="preview-modal-header"><div><p className="folder-modal-eyebrow">FILE HISTORY</p><h2 id="file-versions-title">{file.original_name}</h2></div><button className="folder-modal-close" type="button" onClick={onClose} aria-label="Close version history"><SvgIcon name="close" /></button></header>
+      <div className="version-dialog-toolbar"><span>Encrypted versions are retained when a new version is uploaded.</span><input ref={inputRef} type="file" hidden onChange={upload} /><button type="button" className="button" onClick={() => inputRef.current?.click()} disabled={Boolean(busy)}>{busy === "upload" ? "Uploading…" : "Upload new version"}</button></div>
+      {error && <p className="version-dialog-error" role="alert">{error}<button type="button" onClick={refresh} disabled={loading}>Retry</button></p>}
+      {loading ? <p className="dashboard-empty" role="status">Loading versions…</p> : <div className="version-list">{versions.map((version) => <article className="version-row" key={version.is_current ? "current" : version.id}><div><strong>Version {version.version_number}{version.is_current ? <span className="version-current-badge">Current</span> : null}</strong><small>{version.uploader || "Original version"} · {version.created_at ? new Date(version.created_at).toLocaleString() : "Date unavailable"} · {formatSize(version.size_bytes)}</small></div><div className="workspace-file-actions"><button type="button" onClick={() => download(version)} disabled={Boolean(busy)}>{busy === `download:${version.id}` ? "Preparing…" : "Download"}</button>{!version.is_current && <button type="button" onClick={() => restore(version)} disabled={Boolean(busy)}>{busy === `restore:${version.id}` ? "Restoring…" : "Restore"}</button>}</div></article>)}</div>}
+    </section>
+  </div>;
+}
+
+function getTrashErrorMessage(error, fallback) {
+  const status = error?.response?.status;
+  const detail = error?.response?.data?.detail;
+  if (typeof detail === "string" && detail.trim()) return detail;
+  if (Array.isArray(detail)) {
+    const messages = detail.map((entry) => typeof entry?.msg === "string" ? entry.msg : "").filter(Boolean);
+    if (messages.length) return messages.join(" ");
+  }
+  if (detail && typeof detail === "object" && typeof detail.msg === "string") return detail.msg;
+  if (!error?.response && error?.request) return "TrustShare could not reach the server. Check your connection and try again.";
+  if (status === 403) return "You do not have permission to manage this Trash item.";
+  if (status === 404) return "This Trash item is no longer available. Refresh the list.";
+  if (status === 409) return "The file could not be restored because its location has changed. Refresh and try again.";
+  if (status === 503) return "Stored file cleanup failed. The item remains in Trash; try again later.";
+  if (status >= 500) return "TrustShare could not complete the request. Your Trash item has not been confirmed as changed.";
+  return fallback;
+}
+
 function DashboardPage() {
   const navigate = useNavigate();
   const location = useLocation();
@@ -1698,6 +1851,7 @@ function DashboardPage() {
   const isAnalyticsPage = workspacePage === "analytics";
   const isStoragePage = workspacePage === "storage";
   const isSecurityPage = workspacePage === "security";
+  const isSettingsPage = workspacePage === "settings";
   const isSharedByMePage = workspacePage === "shared-by-me";
   const isFavoritesPage = workspacePage === "favorites";
   const isTrashPage = workspacePage === "trash";
@@ -1713,6 +1867,14 @@ function DashboardPage() {
 
   const [files, setFiles] = useState([]);
   const [allFiles, setAllFiles] = useState([]);
+  const [versionFile, setVersionFile] = useState(null);
+  const [trashItems, setTrashItems] = useState([]);
+  const [trashLoading, setTrashLoading] = useState(false);
+  const [trashBusy, setTrashBusy] = useState("");
+  const [trashError, setTrashError] = useState("");
+  const [trashNotice, setTrashNotice] = useState(null);
+  const [trashDialog, setTrashDialog] = useState(null);
+  const trashRequestInFlight = useRef(false);
   const [storageSummary, setStorageSummary] = useState(null);
   const [favorites, setFavorites] = useState([]);
   const [favoriteBusy, setFavoriteBusy] = useState("");
@@ -1739,6 +1901,28 @@ function DashboardPage() {
   const [activeTab, setActiveTab] = useState("All files");
   const [sortBy, setSortBy] = useState("date");
   const [sortDirection, setSortDirection] = useState("desc");
+  const [fileViewMode, setFileViewMode] = useState("list");
+  const [confirmFileDelete, setConfirmFileDelete] = useState(true);
+
+  useEffect(() => {
+    let active = true;
+    const applyPreferences = (preferences) => {
+      if (!preferences) return;
+      setSortBy(preferences.files?.sort_by === "created_at" ? "date" : preferences.files?.sort_by || "date");
+      setSortDirection(preferences.files?.sort_direction || "desc");
+      setFileViewMode(preferences.files?.view || "list");
+      setConfirmFileDelete(preferences.files?.confirm_delete !== false);
+      document.documentElement.dataset.tsSidebar = preferences.appearance?.sidebar_collapsed ? "collapsed" : "expanded";
+      document.documentElement.dataset.tsDensity = preferences.appearance?.density || "comfortable";
+      document.documentElement.dataset.tsMotion = preferences.accessibility?.reduce_motion === null || preferences.accessibility?.reduce_motion === undefined ? "system" : preferences.accessibility.reduce_motion ? "reduced" : "full";
+      document.documentElement.dataset.tsContrast = preferences.accessibility?.high_contrast ? "high" : "normal";
+      document.documentElement.style.setProperty("--ts-user-text-scale", `${preferences.accessibility?.text_scale || 100}%`);
+    };
+    getAccountSettings().then((result) => { if (active) applyPreferences(result.preferences); }).catch(() => {});
+    const onPreferences = (event) => applyPreferences(event.detail);
+    window.addEventListener("trustshare-preferences-updated", onPreferences);
+    return () => { active = false; window.removeEventListener("trustshare-preferences-updated", onPreferences); };
+  }, []);
 
   const [folderBusy, setFolderBusy] = useState(false);
   const [openingFolderId, setOpeningFolderId] = useState(null);
@@ -1750,6 +1934,90 @@ function DashboardPage() {
   const [deleteChoice, setDeleteChoice] = useState("keep_files");
   const [confirmPermanentDelete, setConfirmPermanentDelete] =
     useState(false);
+
+  const refreshTrash = useCallback(async () => {
+    if (trashRequestInFlight.current) return false;
+    trashRequestInFlight.current = true;
+    setTrashLoading(true);
+    setTrashError("");
+    try {
+      const items = await listTrash();
+      setTrashItems(Array.isArray(items) ? items : []);
+      return true;
+    } catch (err) {
+      setTrashError(getTrashErrorMessage(err, "Trash could not be loaded. Try again."));
+      return false;
+    } finally {
+      trashRequestInFlight.current = false;
+      setTrashLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (isTrashPage) refreshTrash();
+  }, [isTrashPage, refreshTrash]);
+
+  async function restoreTrashItem(item) {
+    setTrashBusy(String(item.id));
+    setTrashError("");
+    setTrashNotice("");
+    try {
+      const folderUnlock = item.folder_password_protected
+        ? await getParentFolderPassword(item)
+        : null;
+      if (item.folder_password_protected && !folderUnlock) return;
+      await restoreTrashedFile(item.id, folderUnlock);
+      setTrashItems((current) => current.filter((entry) => entry.id !== item.id));
+      setTrashNotice({ kind: "success", message: `${item.original_name} was restored.` });
+      void refreshTrash();
+      listFiles().then((rows) => setAllFiles(rows)).catch(() => {});
+    } catch (err) {
+      setTrashNotice({ kind: "error", message: getTrashErrorMessage(err, "Could not restore this file. Try again.") });
+    } finally { setTrashBusy(""); }
+  }
+
+  async function permanentlyDeleteTrashItem(item) {
+    setTrashBusy(String(item.id));
+    setTrashError("");
+    setTrashNotice("");
+    try {
+      await permanentlyDeleteTrashedFile(item.id);
+      const refreshed = await refreshTrash();
+      setTrashDialog(null);
+      if (refreshed) setTrashNotice({ kind: "success", message: `${item.original_name} was permanently deleted.` });
+      else setTrashNotice({ kind: "error", message: "The file was deleted, but the Trash list could not be refreshed." });
+    } catch (err) {
+      setTrashNotice({ kind: "error", message: getTrashErrorMessage(err, "Could not permanently delete this file. Try again.") });
+    } finally { setTrashBusy(""); }
+  }
+
+  async function emptyUserTrash() {
+    setTrashBusy("empty");
+    setTrashError("");
+    setTrashNotice("");
+    try {
+      const result = await emptyTrash();
+      const refreshed = await refreshTrash();
+      setTrashDialog(null);
+      if (result?.failed_count) {
+        setTrashNotice({ kind: "error", message: `${result.deleted_count} file(s) permanently deleted; ${result.failed_count} could not be removed and remain in Trash.` });
+      } else if (refreshed) {
+        setTrashNotice({ kind: "success", message: `${result?.deleted_count ?? trashItems.length} file(s) permanently deleted.` });
+      } else {
+        setTrashNotice({ kind: "error", message: "Trash was emptied, but the list could not be refreshed." });
+      }
+    } catch (err) {
+      setTrashNotice({ kind: "error", message: getTrashErrorMessage(err, "Could not empty Trash. No success was reported; refresh and retry.") });
+    } finally { setTrashBusy(""); }
+  }
+
+  const closeTrashDialog = useCallback(() => setTrashDialog(null), []);
+  const dismissTrashNotice = useCallback(() => setTrashNotice(null), []);
+  function confirmTrashDialog() {
+    if (!trashDialog) return;
+    if (trashDialog.kind === "empty") return emptyUserTrash();
+    return permanentlyDeleteTrashItem(trashDialog.item);
+  }
 
   const [fileToDelete, setFileToDelete] = useState(null);
   const [fileDeleteBusy, setFileDeleteBusy] = useState(false);
@@ -2840,6 +3108,19 @@ function DashboardPage() {
     }
   }
 
+  async function getVersionAccess(file) {
+    const folderUnlockToken = await getParentFolderPassword(file);
+    if (file.folder_id != null && file.is_parent_folder_password_protected && !folderUnlockToken) return null;
+    const password = file.is_password_protected ? await askForFilePassword(file, "Version history") : null;
+    if (file.is_password_protected && !password) return null;
+    return { password, folderUnlockToken };
+  }
+
+  async function refreshAfterVersionChange(credentials = {}) {
+    await refreshFolderFiles(activeFolderId, credentials.folderUnlockToken || null);
+    await refreshDashboardPanels();
+  }
+
   async function handleDownload(file) {
     setError("");
 
@@ -2898,14 +3179,18 @@ function DashboardPage() {
   // --------------------------------------------------
 
   function handleDelete(file) {
-    setFileToDelete(file);
     setError("");
+    if (!confirmFileDelete) {
+      confirmDeleteFile(file);
+      return;
+    }
+    setFileToDelete(file);
   }
 
-async function confirmDeleteFile() {
-  if (!fileToDelete || fileDeleteBusy) return;
+async function confirmDeleteFile(targetFile = fileToDelete) {
+  if (!targetFile || fileDeleteBusy) return;
 
-  const file = fileToDelete;
+  const file = targetFile;
   let folderPassword;
   let filePassword = null;
 
@@ -3805,16 +4090,16 @@ async function confirmDeleteFile() {
           <button className={workspacePage === "analytics" ? "sidebar-item active" : "sidebar-item"} type="button" onClick={() => navigateSidebar("/dashboard/analytics")}><SidebarIcon name="chart"/><span className="sidebar-item-label">File Analytics</span></button>
           <button className={isActivityPage ? "sidebar-item active" : "sidebar-item"} type="button" onClick={() => navigateSidebar("/dashboard/activity")}><SidebarIcon name="history"/><span className="sidebar-item-label">Activity Logs</span></button>
           <button className={isSecurityPage ? "sidebar-item active" : "sidebar-item"} type="button" onClick={() => navigateSidebar("/dashboard/security")}><SidebarIcon name="shield"/><span className="sidebar-item-label">Security</span></button>
-          <button className="sidebar-item" type="button" onClick={() => navigateSidebar("/account")}><SidebarIcon name="settings"/><span className="sidebar-item-label">Settings</span></button>
+          <button className={isSettingsPage ? "sidebar-item active" : "sidebar-item"} type="button" onClick={() => navigateSidebar("/dashboard/settings")}><SidebarIcon name="settings"/><span className="sidebar-item-label">Settings</span></button>
           {user?.role === "super_admin" && <button className="sidebar-item" type="button" onClick={() => navigate("/admin")}><SidebarIcon name="shield"/><span className="sidebar-item-label">Admin dashboard</span></button>}
         </nav>
         <div className="sidebar-bottom"><div className="sidebar-storage-heading"><SidebarIcon name="storage"/><span>Storage</span><strong>{storageSummary ? `${Math.round(storageSummary.usage_percent || 0)}%` : "—"}</strong></div>{storageSummary ? <><div className="sidebar-storage-values">{formatSize(storageSummary.used_bytes)} <span>of {formatSize(storageSummary.total_bytes)}</span></div><div className="sidebar-storage-track" role="progressbar" aria-label="Storage used" aria-valuenow={storageSummary.usage_percent || 0} aria-valuemin="0" aria-valuemax="100"><span style={{ width: `${Math.min(100, Math.max(0, storageSummary.usage_percent || 0))}%` }}/></div></> : <p className="sidebar-storage-unavailable">Storage information unavailable</p>}<button className="sidebar-signout" onClick={handleSignOut}>Sign out</button></div>
       </aside>
 
-      <main className="workspace-main">
+      <main className={`workspace-main${isTrashPage ? " trash-workspace-main" : ""}`}>
         <header className="workspace-topbar">
           <button className="workspace-menu-toggle" type="button" aria-label="Open navigation" aria-expanded={sidebarOpen} onClick={() => setSidebarOpen(true)}><SidebarIcon name="menu"/></button>
-          <div className="workspace-breadcrumb"><span className="eyebrow">YOUR WORKSPACE</span><p><strong>{isAnalyticsPage ? "File analytics" : isStoragePage ? "Storage" : isSecurityPage ? "Security" : isFavoritesPage ? "Favorites" : isTrashPage ? "Trash" : isSharedByMePage ? "Shared by me" : isRecentUploadsPage ? "Recent" : isActivityPage ? "Activity logs" : workspacePage === "shared" ? "Shared with me" : workspacePage === "files" ? activeFolder?.name || "My files" : activeFolder?.name || "Dashboard"}</strong></p></div>
+          <div className="workspace-breadcrumb"><span className="eyebrow">YOUR WORKSPACE</span><p><strong>{isAnalyticsPage ? "File analytics" : isStoragePage ? "Storage" : isSecurityPage ? "Security" : isSettingsPage ? "Settings" : isFavoritesPage ? "Favorites" : isTrashPage ? "Trash" : isSharedByMePage ? "Shared by me" : isRecentUploadsPage ? "Recent" : isActivityPage ? "Activity logs" : workspacePage === "shared" ? "Shared with me" : workspacePage === "files" ? activeFolder?.name || "My files" : activeFolder?.name || "Dashboard"}</strong></p></div>
           <label className="topbar-search"><SvgIcon name="search" /><input type="search" placeholder="Search files and folders" value={search} onChange={(event) => { setSearch(event.target.value); setFolderSearch(event.target.value); if (workspacePage !== "files" && workspacePage !== "shared") navigate("/dashboard/files"); }} aria-label="Search files and folders" /></label>
           <div className="workspace-user"><NotificationBell iconOnly /><details className="profile-menu"><summary><div className="user-avatar">{initials || "U"}</div><span><strong>{name}</strong><small>{user?.role || "user"}</small></span><b>⌄</b></summary><div className="profile-menu-popover"><span>{user?.email || ""}</span><button type="button" onClick={() => navigate("/account")}>Account settings</button><button type="button" onClick={handleSignOut}>Sign out</button></div></details></div>
         </header>
@@ -3882,8 +4167,25 @@ async function confirmDeleteFile() {
         {isAnalyticsPage && <FileAnalyticsPage />}
         {isStoragePage && <StoragePage />}
         {isSecurityPage && <UserSecurityPage />}
+        {isSettingsPage && <UserSettingsPage />}
         {isFavoritesPage && <section className="workspace-files-card dashboard-detail-page"><div className="files-card-heading"><div><h2>Favorites</h2><p>Files and folders saved to your account.</p></div><button type="button" className="button" onClick={() => refreshFavorites().catch((err) => setError(getApiErrorMessage(err)))}>Refresh</button></div>{favorites.length === 0 ? <div className="folder-empty"><span><SvgIcon name="star" /></span><h3>No favorites yet</h3><p>Use the star action on a file or folder to save it here.</p></div> : <div className="dashboard-activity-list">{favorites.map((entry) => <div className="dashboard-activity-row" key={`${entry.kind}-${entry.id}`}><span><strong>{entry.kind === "folder" ? `${entry.name}` : entry.original_name}</strong><small>{entry.kind === "folder" ? `Folder · ${entry.owner_name}${entry.is_shared ? ` · ${entry.permission}` : " · You own this"}` : `${formatSize(entry.size_bytes)} · ${entry.owner_name}${entry.is_shared ? " · Shared with you" : " · You own this"}`}</small></span><span className="workspace-file-actions">{entry.kind === "folder" ? <button type="button" onClick={() => navigate("/dashboard/files", { state: { openFolderId: entry.id } })}>Open folder</button> : <><button type="button" onClick={() => navigate(entry.is_shared && !entry.shared_folder_id ? "/dashboard/shared" : "/dashboard/files", entry.folder_id ? { state: { openFolderId: entry.folder_id } } : undefined)}>Open location</button><button type="button" onClick={() => handleDownload(entry)}>Download</button></>}<button type="button" disabled={favoriteBusy !== ""} onClick={() => entry.kind === "folder" ? toggleFolderFavorite(entry) : toggleFileFavorite({ ...entry, is_favorite: true })}>{favoriteBusy === `${entry.kind}:${entry.id}` ? "Saving…" : "Remove favorite"}</button></span></div>)}</div>}</section>}
-        {isTrashPage && <section className="workspace-files-card dashboard-detail-page"><div className="files-card-heading"><div><h2>Trash</h2><p>TrustShare currently deletes files and folders permanently after confirmation.</p></div></div><div className="folder-empty"><span><SvgIcon name="trash" /></span><h3>Trash is not enabled</h3><p>Deleted records cannot be restored in this version. No items are stored in Trash, and nothing was changed.</p></div></section>}
+        {isTrashPage && <>
+          <header className="trash-page-header">
+            <div className="trash-page-heading"><span className="trash-page-icon"><SvgIcon name="trash" /></span><div><span className="trash-page-kicker">FILE MANAGEMENT</span><h1>Trash</h1><p>Restore files or permanently remove them from your encrypted storage.</p></div></div>
+            <div className="trash-page-actions"><span className="trash-item-count">{trashItems.length} {trashItems.length === 1 ? "item" : "items"}</span><button type="button" className="button" onClick={refreshTrash} disabled={trashLoading || Boolean(trashBusy)}><SvgIcon name="history" />{trashLoading ? "Refreshing…" : "Refresh"}</button>{trashItems.length > 0 && <button type="button" className="button trash-empty-action" onClick={() => setTrashDialog({ kind: "empty", count: trashItems.length })} disabled={trashLoading || Boolean(trashBusy)}>Empty Trash</button>}</div>
+          </header>
+          <section className="workspace-files-card dashboard-detail-page trash-page-card" aria-labelledby="trash-files-heading">
+            <div className="files-card-heading"><div><h2 id="trash-files-heading">Deleted files</h2><p>Files remain encrypted while in Trash. No automatic deletion policy is configured.</p></div>{!trashLoading && trashItems.length > 0 && <span className="trash-size-total">{formatSize(trashItems.reduce((total, item) => total + (Number(item.size_bytes) || 0), 0))} total</span>}</div>
+            {trashError && <div className="trash-feedback trash-feedback-error" role="alert"><span>{trashError}</span><button type="button" className="button" onClick={refreshTrash} disabled={trashLoading}>Retry</button></div>}
+            {trashLoading ? <div className="trash-loading" role="status"><span className="trash-spinner" aria-hidden="true"/>Loading Trash…</div> : trashError && !trashItems.length ? null : trashItems.length === 0 ? <div className="folder-empty trash-empty-state"><span><SvgIcon name="trash" /></span><h3>Your Trash is empty</h3><p>Files you delete will appear here. You can restore them or permanently delete them at any time.</p><button className="button" type="button" onClick={() => navigate("/dashboard/files")}>Go to My Files</button></div> : <div className="file-list trash-file-list">{trashItems.map((item) => <article className="workspace-file-row trash-file-row" key={item.id}>
+              <span className="workspace-file-icon trash-file-type" aria-hidden="true">{fileIcon(item.original_name)}</span>
+              <div className="workspace-file-info trash-file-info"><strong title={item.original_name}>{item.original_name || "Untitled file"}</strong><small>{item.content_type || "Unknown file type"} <span aria-hidden="true">·</span> {formatSize(item.size_bytes)}</small><small>Deleted <time dateTime={item.deleted_at || undefined}>{item.deleted_at ? new Date(item.deleted_at).toLocaleString() : "Date unavailable"}</time><span aria-hidden="true">·</span> {item.folder_name ? `From ${item.folder_name}` : "Original folder unavailable"}</small></div>
+              <div className="workspace-file-actions trash-file-actions"><button type="button" disabled={Boolean(trashBusy) || trashLoading} onClick={() => restoreTrashItem(item)}>{trashBusy === String(item.id) ? "Restoring…" : "Restore"}</button><button type="button" className="delete-file-button" disabled={Boolean(trashBusy) || trashLoading} onClick={() => setTrashDialog({ kind: "file", item })}>Delete permanently</button></div>
+            </article>)}</div>}
+          </section>
+        {trashDialog && <TrashConfirmationDialog dialog={trashDialog} busy={Boolean(trashBusy)} onCancel={closeTrashDialog} onConfirm={confirmTrashDialog} />}
+        </>}
+        {isTrashPage && <TrashToast notice={trashNotice} onDismiss={dismissTrashNotice} />}
         {isSharedByMePage && <section className="workspace-welcome"><div><span className="insights-eyebrow">COLLABORATION</span><h1>Shared by me</h1><p>Review your current sharing invitations and access status below.</p></div></section>}
 
         {isRecentUploadsPage && <section className="workspace-files-card dashboard-insight-card dashboard-detail-page">
@@ -4271,7 +4573,7 @@ async function confirmDeleteFile() {
             )}
           </div>
 
-          <div className="file-list">
+          <div className={`file-list${fileViewMode === "grid" ? " is-grid" : ""}`}>
             {visibleFiles.map((file) => (
               <article
                 className="workspace-file-row draggable-file-row"
@@ -4348,6 +4650,10 @@ async function confirmDeleteFile() {
 
                   {!file.share_id && !file.is_shared && <button type="button" onClick={() => handleRevokeShare(file)} draggable={false}>
                     Manage access
+                  </button>}
+
+                  {!file.share_id && !file.is_shared && <button type="button" onClick={() => setVersionFile(file)} draggable={false}>
+                    Version history
                   </button>}
 
                   {!file.share_id && (!file.is_shared || file.folder_permission === "editor") && <button
@@ -4441,6 +4747,8 @@ async function confirmDeleteFile() {
           </section>
         </div>
       )}
+
+      {versionFile && <FileVersionsDialog file={versionFile} onClose={() => setVersionFile(null)} getAccess={getVersionAccess} onUpdated={refreshAfterVersionChange} formatSize={formatSize} />}
 
       {/* CUSTOM PROMPT / CONFIRM / ALERT DIALOG */}
 
@@ -4805,7 +5113,7 @@ async function confirmDeleteFile() {
             <h2 id="file-delete-modal-title">Delete file?</h2>
 
             <p className="folder-modal-description">
-              Permanently delete{" "}
+              Move{" "}
               <strong>{fileToDelete.original_name || "this file"}</strong>?
             </p>
 
@@ -4822,7 +5130,7 @@ async function confirmDeleteFile() {
               <button
                 type="button"
                 className="folder-modal-confirm danger-button"
-                onClick={confirmDeleteFile}
+                onClick={() => confirmDeleteFile()}
                 disabled={fileDeleteBusy}
               >
                 {fileDeleteBusy ? "Deleting..." : "Delete file"}
@@ -4847,7 +5155,7 @@ async function confirmDeleteFile() {
             <h2 id="bulk-delete-title">Delete selected files?</h2>
 
             <p className="folder-modal-description">
-              Permanently delete {selectedFileIds.length} selected file(s)?
+              Move {selectedFileIds.length} selected file(s) to Trash?
             </p>
 
             <div className="folder-modal-actions">
@@ -6189,6 +6497,7 @@ export default function App() {
         <Route path="/dashboard/storage" element={<DashboardPage />} />
         <Route path="/dashboard/analytics" element={<DashboardPage />} />
         <Route path="/dashboard/security" element={<DashboardPage />} />
+        <Route path="/dashboard/settings" element={<DashboardPage />} />
         <Route path="*" element={<NotFound />} />
       </Routes>
     </BrowserRouter>

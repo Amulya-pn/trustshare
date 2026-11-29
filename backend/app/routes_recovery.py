@@ -15,6 +15,7 @@ from app.auth import (
     hash_password,
     require_roles,
 )
+from app.activity import record_activity
 from app.database import redis_client
 from app.email_service import send_email
 from app.models import Folder, StoredFile, User
@@ -265,6 +266,7 @@ def start_account_recovery(
         user.email if recoverable_user else email,
     )
     if recoverable_user:
+        record_activity("password_recovery_requested", user.id)
         try:
             _send_otp(user.email, challenge["code"])
         except HTTPException:
@@ -377,6 +379,7 @@ def reset_account_password(
         db.rollback()
         recovery_logger.warning("Account recovery database commit failed: %s", type(exc).__name__)
         raise HTTPException(status_code=503, detail="Password recovery could not be completed. Start a new recovery request.")
+    record_activity("password_recovery_completed", user.id)
     return {"message": "Password reset successfully."}
 
 

@@ -24,6 +24,7 @@ class User(Base):
 
     hashed_password = Column(String(255), nullable=True)
     role = Column(String(20), nullable=False, default="user")
+    session_version = Column(Integer, nullable=False, default=0, server_default="0")
     auth_provider = Column(String(20), nullable=False, default="local")
     provider_subject = Column(String(255), nullable=True)
 
@@ -32,6 +33,28 @@ class User(Base):
         nullable=False,
         server_default=func.now(),
     )
+
+
+class AuthSession(Base):
+    __tablename__ = "auth_sessions"
+
+    session_id = Column(String(36), primary_key=True)
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    user_agent = Column(String(512), nullable=True)
+    ip_address = Column(String(64), nullable=True)
+    created_at = Column(DateTime, nullable=False, server_default=func.now())
+    last_active_at = Column(DateTime, nullable=False, server_default=func.now())
+    expires_at = Column(DateTime, nullable=False, index=True)
+    revoked_at = Column(DateTime, nullable=True)
+
+
+class UserPreference(Base):
+    __tablename__ = "user_preferences"
+
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)
+    preferences_json = Column(Text, nullable=False, default="{}")
+    updated_at = Column(DateTime, nullable=False, server_default=func.now(), onupdate=func.now())
+
 
 
 class LinkedProvider(Base):
@@ -143,6 +166,36 @@ class StoredFile(Base):
         nullable=False,
         server_default=func.now(),
     )
+
+    # Soft deletion preserves the encrypted object and its original location
+    # until the owner restores it or permanently removes it.
+    deleted_at = Column(DateTime, nullable=True, index=True)
+    deleted_folder_name = Column(String(255), nullable=True)
+    version_number = Column(Integer, nullable=False, default=1, server_default="1")
+    current_version_at = Column(DateTime, nullable=True)
+    current_version_uploader_id = Column(Integer, nullable=True)
+
+
+class FileVersion(Base):
+    """An immutable encrypted file object superseded by a newer version."""
+    __tablename__ = "file_versions"
+
+    id = Column(Integer, primary_key=True, index=True)
+    file_id = Column(Integer, ForeignKey("stored_files.id", ondelete="CASCADE"), nullable=False, index=True)
+    owner_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    version_number = Column(Integer, nullable=False)
+    original_name = Column(String(255), nullable=False)
+    content_type = Column(String(255), nullable=False, default="application/octet-stream")
+    size_bytes = Column(BigInteger, nullable=False, default=0)
+    stored_name = Column(String(100), unique=True, nullable=False)
+    encryption_version = Column(Integer, nullable=False, default=0, server_default="0")
+    wrapped_data_key = Column(String(512), nullable=True)
+    encryption_key_id = Column(String(100), nullable=True)
+    storage_backend = Column(String(20), nullable=False, default="local", server_default="local")
+    uploader_id = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    created_at = Column(DateTime, nullable=False, server_default=func.now())
+
+    __table_args__ = (UniqueConstraint("file_id", "version_number", name="uq_file_version_number"),)
 
 
 class FileShare(Base):

@@ -27,6 +27,52 @@ def ensure_milestone2_columns() -> None:
                     present.add(name)
 
 
+def ensure_trash_columns() -> None:
+    """Add soft-delete metadata without changing existing file rows."""
+    additions = {
+        "deleted_at": "DATETIME NULL",
+        "deleted_folder_name": "VARCHAR(255) NULL",
+    }
+    with mysql_engine.begin() as connection:
+        inspector = inspect(connection)
+        if not inspector.has_table("stored_files"):
+            return
+        present = {column["name"] for column in inspector.get_columns("stored_files")}
+        for name, definition in additions.items():
+            if name not in present:
+                connection.execute(text(f"ALTER TABLE `stored_files` ADD COLUMN `{name}` {definition}"))
+                present.add(name)
+
+
+def ensure_session_version_column() -> None:
+    with mysql_engine.begin() as connection:
+        inspector = inspect(connection)
+        if not inspector.has_table("users"):
+            return
+        present = {column["name"] for column in inspector.get_columns("users")}
+        if "session_version" not in present:
+            connection.execute(text("ALTER TABLE `users` ADD COLUMN `session_version` INTEGER NOT NULL DEFAULT 0"))
+
+
+def ensure_file_version_columns() -> None:
+    """Additive version metadata; existing stored objects remain untouched."""
+    additions = {
+        "version_number": "INTEGER NOT NULL DEFAULT 1",
+        "current_version_at": "DATETIME NULL",
+        "current_version_uploader_id": "INTEGER NULL",
+    }
+    with mysql_engine.begin() as connection:
+        inspector = inspect(connection)
+        if not inspector.has_table("stored_files"):
+            return
+        present = {column["name"] for column in inspector.get_columns("stored_files")}
+        for name, definition in additions.items():
+            if name not in present:
+                connection.execute(text(f"ALTER TABLE `stored_files` ADD COLUMN `{name}` {definition}"))
+
+
+
+
 def ensure_share_expiry_reminder_columns() -> None:
     additions = {
         "reminder_90_sent_at": "DATETIME NULL",

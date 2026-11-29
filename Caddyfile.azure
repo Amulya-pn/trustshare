@@ -1,0 +1,11 @@
+{
+	email {$ACME_EMAIL}
+}
+
+{$API_DOMAIN} {
+	# The application accepts 100 MiB files; allow 1 MiB for multipart framing.
+	request_body {
+		max_size 105906176
+	}
+	reverse_proxy backend:8000
+}

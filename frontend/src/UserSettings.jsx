@@ -1,0 +1,102 @@
+import { useCallback, useEffect, useState } from "react";
+import { cancelAccountDeletionRequest, exportAccountData, getAccountDeletionRequest, getAccountSettings, getApiErrorMessage, getStorageSummary, resetUserPreferences, submitAccountDeletionRequest, updateAccountProfile, updateUserPreferences } from "./api";
+
+const DEFAULTS = {
+  appearance: { theme: "dark", density: "comfortable", sidebar_collapsed: false },
+  notifications: { in_app: { sharing: true, collaboration: true, expirations: true } },
+  files: { view: "list", sort_by: "created_at", sort_direction: "desc", confirm_delete: true },
+  accessibility: { reduce_motion: null, text_scale: 100, high_contrast: false },
+};
+const CATEGORIES = ["Profile & Account", "Appearance", "Notifications", "File Preferences", "Accessibility", "Storage & Data"];
+
+export default function UserSettingsPage() {
+  const [category, setCategory] = useState(CATEGORIES[0]);
+  const [profile, setProfile] = useState(null);
+  const [name, setName] = useState("");
+  const [providers, setProviders] = useState([]);
+  const [preferences, setPreferences] = useState(DEFAULTS);
+  const [storage, setStorage] = useState(null);
+  const [loading, setLoading] = useState(true);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const [notice, setNotice] = useState("");
+  const [deletionRequest, setDeletionRequest] = useState(null);
+  const [deleteConfirmation, setDeleteConfirmation] = useState("");
+  const [deletePassword, setDeletePassword] = useState("");
+
+  const refresh = useCallback(async () => {
+    const [accountResult, storageResult, deletionResult] = await Promise.allSettled([getAccountSettings(), getStorageSummary(), getAccountDeletionRequest()]);
+    if (accountResult.status === "fulfilled") {
+      const result = accountResult.value;
+      setProfile(result.profile); setName(result.profile.full_name); setProviders(result.connected_providers || []);
+      setPreferences({ ...DEFAULTS, ...result.preferences, notifications: { ...DEFAULTS.notifications, ...result.preferences?.notifications, in_app: { ...DEFAULTS.notifications.in_app, ...result.preferences?.notifications?.in_app } } });
+    } else setError(getApiErrorMessage(accountResult.reason) || "Account settings could not be loaded.");
+    if (storageResult.status === "fulfilled") setStorage(storageResult.value);
+    if (deletionResult.status === "fulfilled") setDeletionRequest(deletionResult.value.request || null);
+    setLoading(false);
+  }, []);
+  useEffect(() => { void Promise.resolve().then(refresh); }, [refresh]);
+  useEffect(() => {
+    const root = document.documentElement;
+    root.dataset.tsDensity = preferences.appearance.density;
+    root.dataset.tsSidebar = preferences.appearance.sidebar_collapsed ? "collapsed" : "expanded";
+    root.dataset.tsMotion = preferences.accessibility.reduce_motion === null ? "system" : preferences.accessibility.reduce_motion ? "reduced" : "full";
+    root.dataset.tsContrast = preferences.accessibility.high_contrast ? "high" : "normal";
+    root.style.setProperty("--ts-user-text-scale", `${preferences.accessibility.text_scale}%`);
+  }, [preferences]);
+
+  async function savePreferences(next, message = "Preference saved.") {
+    setBusy(true); setError(""); setNotice(""); setPreferences(next);
+    try { const response = await updateUserPreferences(next); setPreferences(response.preferences); window.dispatchEvent(new CustomEvent("trustshare-preferences-updated", { detail: response.preferences })); setNotice(message); }
+    catch (err) { setError(getApiErrorMessage(err) || "Preferences could not be saved."); }
+    finally { setBusy(false); }
+  }
+  async function saveProfile(event) {
+    event.preventDefault(); setBusy(true); setError(""); setNotice("");
+    try { const updated = await updateAccountProfile(name); setProfile((current) => ({ ...current, full_name: updated.full_name })); setName(updated.full_name); setNotice("Profile updated."); }
+    catch (err) { setError(getApiErrorMessage(err) || "Profile could not be updated."); }
+    finally { setBusy(false); }
+  }
+  async function downloadExport() {
+    setBusy(true); setError(""); setNotice("");
+    try { const blob = await exportAccountData(); const url = URL.createObjectURL(blob); const link = document.createElement("a"); link.href = url; link.download = "trustshare-account-export.json"; link.click(); URL.revokeObjectURL(url); setNotice("Your account data export was downloaded."); }
+    catch (err) { setError(getApiErrorMessage(err) || "Data export could not be created."); }
+    finally { setBusy(false); }
+  }
+  async function submitDeletionRequest(event) {
+    event.preventDefault();
+    if (deleteConfirmation !== "DELETE" || !window.confirm("Submit an account deletion request for manual review? No data will be deleted immediately.")) return;
+    setBusy(true); setError(""); setNotice("");
+    try { const result = await submitAccountDeletionRequest({ confirmation: deleteConfirmation, ...(profile?.password_configured ? { current_password: deletePassword } : {}) }); setDeletionRequest({ request_id: result.request_id, status: result.status, requested_at: new Date().toISOString() }); setDeleteConfirmation(""); setDeletePassword(""); setNotice(result.message); }
+    catch (err) { setError(getApiErrorMessage(err) || "Deletion request could not be submitted."); }
+    finally { setBusy(false); }
+  }
+  async function cancelDeletionRequest() {
+    if (!deletionRequest || !window.confirm("Cancel this pending account deletion request?")) return;
+    setBusy(true); setError("");
+    try { await cancelAccountDeletionRequest(deletionRequest.request_id); setDeletionRequest(null); setNotice("Deletion request cancelled."); }
+    catch (err) { setError(getApiErrorMessage(err) || "Request could not be cancelled."); }
+    finally { setBusy(false); }
+  }
+
+  const updateGroup = (group, patch) => savePreferences({ ...preferences, [group]: { ...preferences[group], ...patch } });
+  const updateNotification = (key, value) => savePreferences({ ...preferences, notifications: { ...preferences.notifications, in_app: { ...preferences.notifications.in_app, [key]: value } } });
+  const reset = async () => { if (!window.confirm("Reset all personal preferences to TrustShare defaults?")) return; setBusy(true); setError(""); try { const result = await resetUserPreferences(); setPreferences(result.preferences); window.dispatchEvent(new CustomEvent("trustshare-preferences-updated", { detail: result.preferences })); setNotice("Preferences restored to defaults."); } catch (err) { setError(getApiErrorMessage(err) || "Preferences could not be reset."); } finally { setBusy(false); } };
+
+  const toggle = (label, checked, onChange, disabled = false) => <label className="settings-switch-row" key={label}><span>{label}</span><input type="checkbox" checked={checked} disabled={busy || disabled} onChange={(event) => onChange(event.target.checked)} /><i aria-hidden="true" /></label>;
+  return <main className="insights-page settings-center">
+    <div className="insights-heading"><div><span className="insights-eyebrow">YOUR WORKSPACE</span><h1>Settings Center</h1><p>Manage your account and workspace preferences.</p></div><button type="button" className="button" onClick={() => { setLoading(true); setError(""); refresh(); }} disabled={loading || busy}>Refresh</button></div>
+    {error && <div className="insight-error" role="alert">{error}</div>}{notice && <p className="settings-success" role="status">{notice}</p>}
+    <div className="settings-layout"><nav className="settings-nav" aria-label="Settings categories">{CATEGORIES.map((item) => <button type="button" key={item} className={category === item ? "is-active" : ""} aria-current={category === item ? "page" : undefined} onClick={() => setCategory(item)}>{item}</button>)}<button type="button" className="settings-reset" disabled={busy || loading} onClick={reset}>Reset preferences</button></nav>
+      <section className="settings-content" aria-live="polite">{loading ? <p className="insight-empty" role="status">Loading your settings…</p> : <>
+        {category === "Profile & Account" && <><div className="settings-section-title"><h2>Profile & Account</h2><p>Update basic profile information and review sign-in providers.</p></div><form className="settings-form" onSubmit={saveProfile}><label>Full name<input value={name} minLength="2" maxLength="100" required onChange={(event) => setName(event.target.value)} /></label><label>Email address<input value={profile?.email || ""} readOnly aria-describedby="email-readonly-note" /></label><small id="email-readonly-note" className="settings-hint">Email changes require a verification workflow that is not available in this build.</small><div className="settings-readonly-grid"><p><span>Role</span><strong>{profile?.role || "Unavailable"}</strong></p><p><span>Account created</span><strong>{profile?.created_at ? new Date(profile.created_at).toLocaleDateString() : "Unavailable"}</strong></p><p><span>Account status</span><strong>{profile?.status || "Unavailable"}</strong></p></div><div className="settings-provider-list"><h3>Connected sign-in providers</h3>{providers.length ? providers.map((provider) => <span className="settings-provider" key={provider}>{provider}</span>) : <p>No external provider is connected.</p>}</div><button className="button button-primary" disabled={busy || name.trim() === profile?.full_name}>{busy ? "Saving…" : "Save profile"}</button></form></>}
+        {category === "Appearance" && <><div className="settings-section-title"><h2>Appearance</h2><p>Adjust density while keeping TrustShare’s supported dark theme.</p></div><div className="settings-control-row"><label htmlFor="density">Interface density</label><select id="density" value={preferences.appearance.density} disabled={busy} onChange={(event) => updateGroup("appearance", { density: event.target.value })}><option value="comfortable">Comfortable</option><option value="compact">Compact</option></select></div><div className="settings-control-row"><span>Theme</span><strong>Dark · Supported</strong></div>{toggle("Use a compact sidebar", preferences.appearance.sidebar_collapsed, (value) => updateGroup("appearance", { sidebar_collapsed: value }))}</>}
+        {category === "Notifications" && <><div className="settings-section-title"><h2>In-app notifications</h2><p>Choose optional collaboration notifications. Security-critical alerts remain enabled.</p></div>{toggle("Sharing invitations and access changes", preferences.notifications.in_app.sharing, (value) => updateNotification("sharing", value))}{toggle("Collaboration and file activity", preferences.notifications.in_app.collaboration, (value) => updateNotification("collaboration", value))}{toggle("Share expiration reminders", preferences.notifications.in_app.expirations, (value) => updateNotification("expirations", value))}<p className="settings-hint">Email delivery preferences are not separately configurable. Sharing invitations and recovery emails follow their existing workflows.</p></>}
+        {category === "File Preferences" && <><div className="settings-section-title"><h2>File Preferences</h2><p>Set defaults for file lists and deletion confirmation.</p></div><div className="settings-control-row"><label htmlFor="view-pref">Default view</label><select id="view-pref" value={preferences.files.view} disabled={busy} onChange={(event) => updateGroup("files", { view: event.target.value })}><option value="list">List</option><option value="grid">Grid</option></select></div><div className="settings-control-row"><label htmlFor="sort-pref">Default sorting</label><select id="sort-pref" value={preferences.files.sort_by} disabled={busy} onChange={(event) => updateGroup("files", { sort_by: event.target.value })}><option value="created_at">Date created</option><option value="name">Name</option><option value="size">Size</option></select></div><div className="settings-control-row"><label htmlFor="direction-pref">Sort direction</label><select id="direction-pref" value={preferences.files.sort_direction} disabled={busy} onChange={(event) => updateGroup("files", { sort_direction: event.target.value })}><option value="desc">Descending</option><option value="asc">Ascending</option></select></div>{toggle("Confirm before moving files to Trash", preferences.files.confirm_delete, (value) => updateGroup("files", { confirm_delete: value }))}</>}
+        {category === "Accessibility" && <><div className="settings-section-title"><h2>Accessibility</h2><p>Choose motion, text size, and contrast preferences for this workspace.</p></div><div className="settings-control-row"><label htmlFor="motion-pref">Motion</label><select id="motion-pref" value={preferences.accessibility.reduce_motion === null ? "system" : preferences.accessibility.reduce_motion ? "reduced" : "full"} disabled={busy} onChange={(event) => updateGroup("accessibility", { reduce_motion: event.target.value === "system" ? null : event.target.value === "reduced" })}><option value="system">Follow device setting</option><option value="reduced">Reduce motion</option><option value="full">Allow motion</option></select></div><div className="settings-control-row"><label htmlFor="text-scale">Text size</label><select id="text-scale" value={preferences.accessibility.text_scale} disabled={busy} onChange={(event) => updateGroup("accessibility", { text_scale: Number(event.target.value) })}><option value="90">90%</option><option value="100">100%</option><option value="110">110%</option><option value="120">120%</option></select></div>{toggle("High contrast", preferences.accessibility.high_contrast, (value) => updateGroup("accessibility", { high_contrast: value }))}<p className="settings-hint">Keyboard navigation and visible focus indicators are supported by default.</p></>}
+        {category === "Storage & Data" && <><div className="settings-section-title"><h2>Storage & Data</h2><p>Review your current quota and export a safe copy of account metadata.</p></div>{storage ? <div className="settings-readonly-grid"><p><span>Storage used</span><strong>{formatBytes(storage.used_bytes)}</strong></p><p><span>Quota</span><strong>{formatBytes(storage.total_bytes)}</strong></p><p><span>Available</span><strong>{formatBytes(storage.remaining_bytes)}</strong></p><p><span>Files</span><strong>{storage.file_count}</strong></p></div> : <p className="insight-error">Storage information is currently unavailable.</p>}<div className="settings-data-actions"><button type="button" className="button button-primary" disabled={busy} onClick={downloadExport}>{busy ? "Preparing…" : "Download account data"}</button><p className="settings-hint">The export includes profile details, preferences, owned file/folder metadata, shares you created, and recent activity. It excludes file contents, passwords, tokens, encryption keys, and network addresses.</p></div><div className="security-unavailable"><strong>Account deletion request · Manual review</strong><p>Submitting a request does not delete your account or files. An operator must review ownership and shared-data consequences before any deletion.</p>{deletionRequest ? <div className="settings-deletion-state"><span>Request {deletionRequest.request_id} · Awaiting manual review</span><button type="button" disabled={busy} onClick={cancelDeletionRequest}>Cancel request</button></div> : <form className="settings-form" onSubmit={submitDeletionRequest}><label>Type DELETE to request review<input value={deleteConfirmation} onChange={(event) => setDeleteConfirmation(event.target.value)} minLength="6" maxLength="6" required autoComplete="off" /></label>{profile?.password_configured && <label>Current password<input type="password" value={deletePassword} onChange={(event) => setDeletePassword(event.target.value)} required autoComplete="current-password" /></label>}<button className="button" disabled={busy || deleteConfirmation !== "DELETE"}>{busy ? "Submitting…" : "Submit deletion request"}</button></form>}</div></>}
+      </>}</section></div>
+  </main>;
+}
+
+function formatBytes(value = 0) { const bytes = Number(value) || 0; if (bytes < 1024) return `${bytes} B`; const unit = Math.min(Math.floor(Math.log(bytes) / Math.log(1024)), 4); return `${(bytes / 1024 ** unit).toFixed(1)} ${["B", "KB", "MB", "GB", "TB"][unit]}`; }

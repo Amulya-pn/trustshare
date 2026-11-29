@@ -1,5 +1,6 @@
 import asyncio
 import unittest
+from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
@@ -9,7 +10,7 @@ from fastapi.exceptions import HTTPException
 import app.routes_auth as routes_auth
 import app.routes_folders as routes_folders
 import app.routes_recovery as routes_recovery
-from app.models import User
+from app.models import AuthSession, User
 from app.schemas import (
     AccountRecoveryStartRequest,
     LoginRequest,
@@ -20,17 +21,18 @@ from app.schemas import (
 class FakeQuery:
     def __init__(self, users):
         self.users = users
-        self.email = None
+        self.filters = {}
 
     def filter(self, *conditions):
         for condition in conditions:
-            if getattr(condition.left, "key", None) == "email":
-                self.email = condition.right.value
+            key = getattr(condition.left, "key", None)
+            if key is not None:
+                self.filters[key] = getattr(condition.right, "value", None)
         return self
 
     def first(self):
         return next(
-            (user for user in self.users if user.email == self.email),
+            (user for user in self.users if all(getattr(user, key, None) == value for key, value in self.filters.items())),
             None,
         )
 
@@ -38,17 +40,23 @@ class FakeQuery:
 class FakeSession:
     def __init__(self):
         self.users = []
+        self.sessions = []
         self.next_id = 1
 
     def query(self, model):
+        if model is AuthSession:
+            return FakeQuery(self.sessions)
         if model is not User:
             raise AssertionError("Unexpected model queried")
         return FakeQuery(self.users)
 
-    def add(self, user):
-        user.id = self.next_id
-        self.next_id += 1
-        self.users.append(user)
+    def add(self, record):
+        if isinstance(record, User):
+            record.id = self.next_id
+            self.next_id += 1
+            self.users.append(record)
+        else:
+            self.sessions.append(record)
 
     def commit(self):
         return None
@@ -158,6 +166,24 @@ class AuthenticationRouteTests(unittest.TestCase):
 
         self.assertEqual(logged_in["token_type"], "bearer")
         self.assertEqual(logged_in["user"]["email"], "testuser@example.com")
+        self.assertEqual(len(self.db.sessions), 2)
+        self.assertNotIn("access_token", vars(self.db.sessions[0]))
+
+    def test_revoked_tracked_session_is_rejected(self):
+        from fastapi.security import HTTPAuthorizationCredentials
+        import app.auth as auth
+
+        response = routes_auth.register(
+            RegisterRequest(full_name="Session User", email="session@example.com", password="correct-password"),
+            request(), self.db,
+        )
+        credentials = HTTPAuthorizationCredentials(scheme="Bearer", credentials=response["access_token"])
+        user = auth.get_current_user(credentials=credentials, db=self.db)
+        self.assertEqual(user.id, self.db.users[0].id)
+        self.db.sessions[0].revoked_at = datetime.now(timezone.utc).replace(tzinfo=None)
+        with self.assertRaises(HTTPException) as context:
+            auth.get_current_user(credentials=credentials, db=self.db)
+        self.assertEqual(context.exception.status_code, 401)
 
     def test_invalid_password_and_unknown_email_are_rejected(self):
         routes_auth.register(

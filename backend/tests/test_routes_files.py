@@ -59,8 +59,20 @@ class FakeQuery:
         for condition in self.conditions:
             key = getattr(condition.left, "key", None)
             expected = getattr(condition.right, "value", None)
+            if key is None:
+                continue
 
-            if key is not None and getattr(record, key) != expected:
+            actual = getattr(record, key, None)
+            operator = getattr(condition, "operator", None)
+            # SQLAlchemy represents nullable-column checks as IS / IS NOT
+            # expressions; these must retain their null semantics in fakes.
+            if operator is not None and getattr(operator, "__name__", "") == "is_not":
+                if actual is expected:
+                    return False
+            elif operator is not None and getattr(operator, "__name__", "") == "is_":
+                if actual is not expected:
+                    return False
+            elif actual != expected:
                 return False
 
         return True
@@ -80,6 +92,8 @@ class FakeDb:
 
     def query(self, _model):
         if _model is Favorite.file_id or _model is Favorite.folder_id:
+            return FakeQuery([])
+        if _model is FileShare:
             return FakeQuery([])
         return FakeQuery(self.records)
 
@@ -215,6 +229,8 @@ class FileOwnershipTests(unittest.TestCase):
             content_type="text/plain",
             size_bytes=12,
             created_at=None,
+            deleted_at=None,
+            deleted_folder_name=None,
         )
 
     def test_owner_can_list_and_download_own_file(self):
@@ -499,6 +515,8 @@ class StorageAccountingTests(unittest.TestCase):
             size_bytes=12,
             folder_id=None,
             created_at=None,
+            deleted_at=None,
+            deleted_folder_name=None,
         )
 
     def test_storage_uses_actual_file_bytes_and_counts_folder_files_once(self):
@@ -558,48 +576,26 @@ class StorageAccountingTests(unittest.TestCase):
         move_file(file_id=record.id, folder_id=77, password=None, destination_password=None, current_user=self.user_a, db=db)
         self.assertEqual(get_used_storage(self.user_a.id, db), before)
 
-    def test_delete_removes_file_before_storage_record_is_removed(self):
+    def test_delete_moves_file_to_trash_without_removing_encrypted_storage(self):
         record = self.file_record()
         record.password_hash = None
         db = FakeDb([record])
         with patch.object(routes_files, "record_activity") as activity_mock:
             delete_file(file_id=record.id, password=None, folder_password=None, current_user=self.user_a, db=db)
-        self.assertFalse((self.upload_dir / record.stored_name).exists())
-        self.assertEqual(get_used_storage(self.user_a.id, db), 0)
-        self.assertEqual(activity_mock.call_args.args[0], "file_delete_success")
+        self.assertTrue((self.upload_dir / record.stored_name).exists())
+        self.assertEqual(db.records, [record])
+        self.assertIsNotNone(record.deleted_at)
+        self.assertEqual(get_used_storage(self.user_a.id, db), 12)
+        self.assertEqual(activity_mock.call_args.args[0], "file_trashed")
 
-    def test_azure_delete_removes_blob_before_committing_record_removal(self):
+    def test_azure_delete_moves_file_to_trash_without_deleting_blob(self):
         record = self.file_record()
         record.password_hash = None
         record.storage_backend = "azure"
         db = FakeDb([record])
-        events = []
-
-        def fake_get_object(key, backend):
-            events.append(("get", key, backend))
-            return b"encrypted-backup"
-
-        def fake_delete_object(key, backend):
-            events.append(("delete", key, backend))
-
-        original_delete = db.delete
-
-        def tracked_delete(item):
-            events.append(("db_delete", item.id))
-            original_delete(item)
-
-        def tracked_commit():
-            events.append(("commit",))
-            db.committed = True
-
-        db.delete = tracked_delete
-        db.commit = tracked_commit
-
         with patch.object(
-            routes_files.storage_service, "get_object", side_effect=fake_get_object
-        ), patch.object(
-            routes_files.storage_service, "delete_object", side_effect=fake_delete_object
-        ), patch.object(
+            routes_files.storage_service, "delete_object"
+        ) as delete_mock, patch.object(
             routes_files, "record_activity"
         ) as activity_mock:
             delete_file(
@@ -610,41 +606,25 @@ class StorageAccountingTests(unittest.TestCase):
                 db=db,
             )
 
-        self.assertEqual(
-            events,
-            [
-                ("get", record.stored_name, "azure"),
-                ("delete", record.stored_name, "azure"),
-                ("db_delete", record.id),
-                ("commit",),
-            ],
-        )
-        self.assertEqual(db.records, [])
+        self.assertIsNotNone(record.deleted_at)
+        self.assertEqual(db.records, [record])
         self.assertTrue(db.committed)
-        activity_mock.assert_called_once()
-        self.assertEqual(activity_mock.call_args.args[0], "file_delete_success")
+        delete_mock.assert_not_called()
+        self.assertEqual(activity_mock.call_args.args[0], "file_trashed")
 
-    def test_azure_delete_restores_blob_when_database_commit_fails(self):
+    def test_trash_database_failure_does_not_delete_azure_blob(self):
         record = self.file_record()
         record.password_hash = None
         record.storage_backend = "azure"
         db = FakeDb([record])
-        backup = b"original-encrypted-blob"
-        restored = []
-
         def fail_commit():
             raise RuntimeError("simulated database commit failure")
 
         db.commit = fail_commit
 
         with patch.object(
-            routes_files.storage_service, "get_object", return_value=backup
-        ), patch.object(
             routes_files.storage_service, "delete_object"
         ) as delete_mock, patch.object(
-            routes_files.storage_service, "put_object",
-            side_effect=lambda key, data, backend: restored.append((key, data, backend)),
-        ) as restore_mock, patch.object(
             routes_files, "record_activity"
         ) as activity_mock:
             with self.assertRaises(HTTPException) as context:
@@ -657,12 +637,97 @@ class StorageAccountingTests(unittest.TestCase):
                 )
 
         self.assertEqual(context.exception.status_code, 500)
-        delete_mock.assert_called_once_with(record.stored_name, "azure")
-        restore_mock.assert_called_once_with(record.stored_name, backup, "azure")
-        self.assertEqual(restored, [(record.stored_name, backup, "azure")])
+        delete_mock.assert_not_called()
         self.assertFalse(db.committed)
-        self.assertEqual(db.records, [])
+        self.assertEqual(db.records, [record])
         activity_mock.assert_not_called()
+
+    def test_trash_list_is_owner_scoped_and_restore_keeps_storage(self):
+        own = self.file_record()
+        own.deleted_at = datetime.now(timezone.utc).replace(tzinfo=None)
+        other = SimpleNamespace(**vars(own))
+        other.id = 10
+        other.owner_id = 202
+        other.stored_name = "other.upload"
+        db = FakeDb([own, other])
+        self.assertEqual([row["id"] for row in routes_files.list_trash(current_user=self.user_a, db=db)], [own.id])
+        with patch.object(routes_files, "record_activity"):
+            routes_files.restore_trashed_file(file_id=own.id, current_user=self.user_a, db=db)
+        self.assertIsNone(own.deleted_at)
+        self.assertTrue((self.upload_dir / own.stored_name).exists())
+
+    def test_user_cannot_restore_or_permanently_delete_another_users_trash(self):
+        record = self.file_record()
+        record.deleted_at = datetime.now(timezone.utc).replace(tzinfo=None)
+        db = FakeDb([record])
+        for operation in (routes_files.restore_trashed_file, routes_files.permanently_delete_trashed_file):
+            with self.assertRaises(HTTPException) as context:
+                operation(file_id=record.id, current_user=SimpleNamespace(id=202), db=db)
+            self.assertEqual(context.exception.status_code, 404)
+        self.assertTrue((self.upload_dir / record.stored_name).exists())
+        self.assertEqual(db.records, [record])
+
+    def test_permanent_delete_cleans_storage_only_after_owner_authorization(self):
+        record = self.file_record()
+        record.deleted_at = datetime.now(timezone.utc).replace(tzinfo=None)
+        db = FakeDb([record])
+        with patch.object(routes_files, "record_activity"):
+            routes_files.permanently_delete_trashed_file(file_id=record.id, current_user=self.user_a, db=db)
+        self.assertFalse((self.upload_dir / record.stored_name).exists())
+        self.assertEqual(db.records, [])
+
+    def test_storage_failure_retains_trashed_database_record(self):
+        record = self.file_record()
+        record.deleted_at = datetime.now(timezone.utc).replace(tzinfo=None)
+        record.storage_backend = "azure"
+        db = FakeDb([record])
+        with patch.object(routes_files.storage_service, "get_object", return_value=b"private file"), patch.object(
+            routes_files.storage_service,
+            "delete_object",
+            side_effect=HTTPException(status_code=503),
+        ), patch.object(routes_files.storage_service, "put_object") as restore_mock:
+            with self.assertRaises(HTTPException) as context:
+                routes_files.permanently_delete_trashed_file(file_id=record.id, current_user=self.user_a, db=db)
+        self.assertEqual(context.exception.status_code, 503)
+        restore_mock.assert_called_once_with(record.stored_name, b"private file", "azure")
+        self.assertEqual(db.records, [record])
+        self.assertTrue((self.upload_dir / record.stored_name).exists())
+
+    def test_trashed_file_is_not_available_to_normal_download(self):
+        record = self.file_record()
+        record.deleted_at = datetime.now(timezone.utc).replace(tzinfo=None)
+        with self.assertRaises(HTTPException) as context:
+            download_file(file_id=record.id, current_user=self.user_a, db=FakeDb([record]))
+        self.assertEqual(context.exception.status_code, 404)
+
+    def test_empty_trash_permanently_removes_only_trashed_files(self):
+        trashed = self.file_record()
+        trashed.deleted_at = datetime.now(timezone.utc).replace(tzinfo=None)
+        active = SimpleNamespace(**vars(trashed))
+        active.id = 11
+        active.stored_name = "active.upload"
+        active.deleted_at = None
+        (self.upload_dir / active.stored_name).write_bytes(b"active file!")
+        db = FakeDb([trashed, active])
+        with patch.object(routes_files, "record_activity"):
+            result = routes_files.empty_trash(current_user=self.user_a, db=db)
+        self.assertEqual(db.records, [active])
+        self.assertFalse((self.upload_dir / trashed.stored_name).exists())
+        self.assertTrue((self.upload_dir / active.stored_name).exists())
+        self.assertEqual(result, {"deleted_count": 1, "failed_count": 0})
+
+    def test_empty_trash_reports_partial_storage_failure(self):
+        trashed = self.file_record()
+        trashed.deleted_at = datetime.now(timezone.utc).replace(tzinfo=None)
+        db = FakeDb([trashed])
+        failure = HTTPException(status_code=503, detail="Stored file cleanup failed.")
+        with patch.object(routes_files, "record_activity"), patch.object(
+            routes_files, "_permanently_delete_trashed", side_effect=failure
+        ):
+            result = routes_files.empty_trash(current_user=self.user_a, db=db)
+        self.assertEqual(result, {"deleted_count": 0, "failed_count": 1})
+        self.assertEqual(db.records, [trashed])
+        self.assertTrue((self.upload_dir / trashed.stored_name).exists())
 
     def test_failed_upload_leaves_no_record_or_stored_bytes(self):
         from fastapi import UploadFile
@@ -719,7 +784,7 @@ class FileSharingTests(unittest.TestCase):
         self.file = SimpleNamespace(
             id=7, owner_id=10, folder_id=None, original_name="shared.txt",
             stored_name="shared.upload", content_type="text/plain", size_bytes=6,
-            created_at=None, password_hash=None,
+            created_at=None, password_hash=None, deleted_at=None,
         )
         (self.upload_dir / self.file.stored_name).write_bytes(b"secret")
         self.db = SharingFakeDb(self.owner, self.recipient, self.file)
@@ -967,7 +1032,10 @@ class FileSharingTests(unittest.TestCase):
                 db=self.db,
             )
 
-        self.assertEqual(self.db.files, [])
+        self.assertEqual(self.db.files, [self.file])
+        self.assertIsNotNone(self.file.deleted_at)
+        self.assertTrue(self.db.shares[0].revoked)
+        self.assertTrue((self.upload_dir / self.file.stored_name).exists())
         self.assertEqual(len(self.db.shares), 1)
         self.assertEqual(
             list_shared_files(current_user=self.recipient, db=self.db),
@@ -1384,7 +1452,7 @@ class FileSharingTests(unittest.TestCase):
         guessed_file = SimpleNamespace(
             id=8, owner_id=30, folder_id=78, original_name="private.txt",
             stored_name="other.upload", content_type="text/plain", size_bytes=1,
-            created_at=None, password_hash=None,
+            created_at=None, password_hash=None, deleted_at=None,
         )
         self.db.files.append(guessed_file)
         with self.assertRaises(HTTPException) as guessed:

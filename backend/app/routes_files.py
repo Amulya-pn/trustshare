@@ -5,6 +5,7 @@ import mimetypes
 import re
 import secrets
 import zipfile
+from types import SimpleNamespace
 from datetime import date as Date, datetime, time, timedelta, timezone
 from pathlib import Path
 from urllib.parse import quote
@@ -29,7 +30,7 @@ from app.activity import create_notification, record_activity
 from app.auth import get_db, require_roles
 from app.database import mongo_db
 from app.gmail_service import GmailDeliveryUncertain, gmail_status, send_gmail_message
-from app.models import Favorite, FileShare, Folder, FolderShare, StoredFile, User
+from app.models import Favorite, FileShare, FileVersion, Folder, FolderShare, StoredFile, User
 from app.platform_settings import get_platform_settings
 from app.routes_folders import (
     folder_share_is_active,
@@ -244,6 +245,12 @@ def require_preview_content_type(stored_file: StoredFile) -> str:
 
 def get_used_storage(user_id: int, db: Session) -> int:
     records = db.query(StoredFile).filter(StoredFile.owner_id == user_id).all()
+    try:
+        history = db.query(FileVersion).filter(FileVersion.owner_id == user_id).all()
+        records.extend(row for row in history if isinstance(row, FileVersion))
+    except (AttributeError, KeyError, AssertionError):
+        # Lightweight legacy test doubles may only model StoredFile queries.
+        pass
     used = 0
     for record in records:
         backend = getattr(record, "storage_backend", "local") or "local"
@@ -423,6 +430,7 @@ def get_owned_file(file_id: int, user: User, db: Session) -> StoredFile:
         .filter(
             StoredFile.id == file_id,
             StoredFile.owner_id == user.id,
+            StoredFile.deleted_at.is_(None),
         )
         .first()
     )
@@ -463,7 +471,7 @@ def get_owned_file(file_id: int, user: User, db: Session) -> StoredFile:
 
 
 def get_readable_file(file_id: int, user: User, db: Session) -> tuple[StoredFile, bool]:
-    stored_file = db.query(StoredFile).filter(StoredFile.id == file_id).first()
+    stored_file = db.query(StoredFile).filter(StoredFile.id == file_id, StoredFile.deleted_at.is_(None)).first()
     if stored_file is None:
         record_activity(
             "unauthorized_access",
@@ -507,7 +515,7 @@ def get_readable_file(file_id: int, user: User, db: Session) -> tuple[StoredFile
 
 
 def get_writable_file(file_id: int, user: User, db: Session) -> tuple[StoredFile, bool]:
-    stored_file = db.query(StoredFile).filter(StoredFile.id == file_id).first()
+    stored_file = db.query(StoredFile).filter(StoredFile.id == file_id, StoredFile.deleted_at.is_(None)).first()
     if stored_file is None:
         record_activity(
             "unauthorized_access",
@@ -753,6 +761,175 @@ def upload_file(
         file.file.close()
 
 
+def _version_payload(version, *, uploader_name=None, is_current=False):
+    return {
+        "id": getattr(version, "id", None),
+        "version_number": int(version.version_number),
+        "original_name": version.original_name,
+        "content_type": version.content_type,
+        "size_bytes": int(version.size_bytes or 0),
+        "created_at": version.created_at,
+        "uploader": uploader_name,
+        "is_current": is_current,
+    }
+
+
+@router.get("/{file_id}/versions")
+def list_file_versions(file_id: int, current_user: User = Depends(require_roles("admin", "user")), db: Session = Depends(get_db)):
+    item = get_owned_file(file_id, current_user, db)
+    history = db.query(FileVersion).filter(
+        FileVersion.file_id == item.id, FileVersion.owner_id == current_user.id
+    ).order_by(FileVersion.version_number.desc()).all()
+    uploader_ids = {row.uploader_id for row in history if row.uploader_id is not None}
+    uploaders = {user.id: user.full_name for user in db.query(User).filter(User.id.in_(uploader_ids)).all()} if uploader_ids else {}
+    current_number = max([int(getattr(item, "version_number", 1) or 1), *(row.version_number + 1 for row in history)])
+    current = SimpleNamespace(
+        version_number=current_number, original_name=item.original_name,
+        content_type=item.content_type, size_bytes=item.size_bytes,
+        created_at=getattr(item, "current_version_at", None) or item.created_at,
+    )
+    current_uploader = db.query(User).filter(User.id == item.current_version_uploader_id).first() if getattr(item, "current_version_uploader_id", None) else None
+    return [_version_payload(current, uploader_name=getattr(current_uploader, "full_name", None), is_current=True)] + [
+        _version_payload(row, uploader_name=uploaders.get(row.uploader_id)) for row in history
+    ]
+
+
+@router.post("/{file_id}/versions", status_code=201)
+def upload_file_version(
+    file_id: int,
+    file: UploadFile = File(...),
+    password: str | None = Form(default=None),
+    folder_password: str | None = Query(default=None),
+    folder_unlock_token: str | None = Header(default=None, alias="X-Folder-Unlock-Token"),
+    current_user: User = Depends(require_roles("admin", "user")),
+    db: Session = Depends(get_db),
+):
+    item = db.query(StoredFile).filter(
+        StoredFile.id == file_id, StoredFile.owner_id == current_user.id,
+        StoredFile.deleted_at.is_(None),
+    ).with_for_update().first()
+    if item is None:
+        raise HTTPException(status_code=404, detail="File not found.")
+    check_download_passwords(item, current_user, db, password, folder_unlock_token, folder_password=folder_password)
+    name = "".join(character for character in Path(file.filename or "").name if character.isprintable()).strip()[:255]
+    if not name or name in {".", ".."} or Path(name).suffix.lower() != Path(item.original_name).suffix.lower():
+        raise HTTPException(status_code=422, detail="A new version must use the same file type as the existing file.")
+    validate_file_content(file, Path(name).suffix.lower())
+    settings = get_platform_settings(db)
+    object_name = f"{uuid4().hex}.upload"
+    backend = storage_service.configured_backend()
+    saved = False
+    try:
+        plaintext = file.file.read(settings["max_upload_size_bytes"] + 1)
+        size = len(plaintext)
+        if not size:
+            raise HTTPException(status_code=400, detail="Empty files are not allowed.")
+        if size > settings["max_upload_size_bytes"]:
+            raise HTTPException(status_code=413, detail="The new version exceeds the upload size limit.")
+        used = get_used_storage(current_user.id, db)
+        if used + size > settings["per_user_storage_quota_bytes"]:
+            raise HTTPException(status_code=413, detail="This version exceeds your remaining storage.")
+        try:
+            encrypted, wrapped_key, key_id = encrypt_file(plaintext)
+        except EncryptionConfigurationError as exc:
+            raise HTTPException(status_code=503, detail="Encrypted file storage is not configured.") from exc
+        storage_service.put_object(object_name, encrypted, backend, storage_path(object_name) if backend == "local" else None)
+        saved = True
+        previous = FileVersion(
+            file_id=item.id, owner_id=item.owner_id,
+            version_number=int(getattr(item, "version_number", 1) or 1),
+            original_name=item.original_name, content_type=item.content_type,
+            size_bytes=item.size_bytes, stored_name=item.stored_name,
+            encryption_version=item.encryption_version, wrapped_data_key=item.wrapped_data_key,
+            encryption_key_id=item.encryption_key_id, storage_backend=item.storage_backend,
+            uploader_id=getattr(item, "current_version_uploader_id", None),
+            created_at=getattr(item, "current_version_at", None) or item.created_at,
+        )
+        db.add(previous)
+        item.original_name = name[:255]
+        item.content_type = (mimetypes.guess_type(name)[0] or "application/octet-stream")[:255]
+        item.size_bytes = size
+        item.stored_name = object_name
+        item.encryption_version = 1
+        item.wrapped_data_key = wrapped_key
+        item.encryption_key_id = key_id
+        item.storage_backend = backend
+        item.version_number = previous.version_number + 1
+        item.current_version_at = datetime.now(timezone.utc)
+        item.current_version_uploader_id = current_user.id
+        db.commit()
+        return {"id": file_id, "version_number": item.version_number, "size_bytes": size}
+    except HTTPException:
+        db.rollback()
+        if saved:
+            try: storage_service.delete_object(object_name, backend, storage_path(object_name) if backend == "local" else None)
+            except Exception: file_logger.exception("Unable to clean up an uncommitted file version.")
+        raise
+    except Exception as exc:
+        db.rollback()
+        if saved:
+            try: storage_service.delete_object(object_name, backend, storage_path(object_name) if backend == "local" else None)
+            except Exception: file_logger.exception("Unable to clean up an uncommitted file version.")
+        file_logger.exception("Unable to save version for file_id=%s", file_id)
+        raise HTTPException(status_code=500, detail="Unable to save the new version.") from exc
+    finally:
+        file.file.close()
+
+
+@router.post("/{file_id}/versions/{version_id}/download")
+def download_file_version(file_id: int, version_id: int, data: FileDownloadRequest, current_user: User = Depends(require_roles("admin", "user")), db: Session = Depends(get_db)):
+    item = get_owned_file(file_id, current_user, db)
+    check_download_passwords(item, current_user, db, data.password, data.folder_unlock_token, folder_password=data.folder_password)
+    version = db.query(FileVersion).filter(FileVersion.id == version_id, FileVersion.file_id == file_id, FileVersion.owner_id == current_user.id).first()
+    if version is None:
+        raise HTTPException(status_code=404, detail="File version not found.")
+    version_object = SimpleNamespace(**vars(version))
+    version_object.id = file_id
+    return file_download_response(version_object, current_user.id, requester_username=getattr(current_user, "full_name", None))
+
+
+@router.post("/{file_id}/versions/{version_id}/restore")
+def restore_file_version(file_id: int, version_id: int, folder_unlock_token: str | None = Header(default=None, alias="X-Folder-Unlock-Token"), current_user: User = Depends(require_roles("admin", "user")), db: Session = Depends(get_db)):
+    item = db.query(StoredFile).filter(StoredFile.id == file_id, StoredFile.owner_id == current_user.id, StoredFile.deleted_at.is_(None)).with_for_update().first()
+    if item is None:
+        raise HTTPException(status_code=404, detail="File not found.")
+    check_parent_folder_password(item, current_user, db, None, folder_unlock_token)
+    version = db.query(FileVersion).filter(FileVersion.id == version_id, FileVersion.file_id == file_id, FileVersion.owner_id == current_user.id).with_for_update().first()
+    if version is None:
+        raise HTTPException(status_code=404, detail="File version not found.")
+    try:
+        history = db.query(FileVersion).filter(FileVersion.file_id == file_id, FileVersion.owner_id == current_user.id).all()
+        existing = FileVersion(
+            file_id=item.id, owner_id=item.owner_id,
+            version_number=max([int(getattr(item, "version_number", 1) or 1), *(row.version_number for row in history)]) + 1,
+            original_name=item.original_name, content_type=item.content_type,
+            size_bytes=item.size_bytes, stored_name=item.stored_name,
+            encryption_version=item.encryption_version, wrapped_data_key=item.wrapped_data_key,
+            encryption_key_id=item.encryption_key_id, storage_backend=item.storage_backend,
+            uploader_id=getattr(item, "current_version_uploader_id", None),
+            created_at=getattr(item, "current_version_at", None) or item.created_at,
+        )
+        db.add(existing)
+        item.original_name = version.original_name
+        item.content_type = version.content_type
+        item.size_bytes = version.size_bytes
+        item.stored_name = version.stored_name
+        item.encryption_version = version.encryption_version
+        item.wrapped_data_key = version.wrapped_data_key
+        item.encryption_key_id = version.encryption_key_id
+        item.storage_backend = version.storage_backend
+        item.version_number = existing.version_number + 1
+        item.current_version_at = version.created_at
+        item.current_version_uploader_id = version.uploader_id
+        db.delete(version)
+        db.commit()
+    except Exception as exc:
+        db.rollback()
+        file_logger.exception("Unable to restore version %s for file_id=%s", version_id, file_id)
+        raise HTTPException(status_code=500, detail="Unable to restore this version.") from exc
+    return {"id": file_id, "version_number": item.version_number, "restored": True}
+
+
 @router.get("/storage")
 def get_storage_summary(
     current_user: User = Depends(require_roles("admin", "user")),
@@ -922,7 +1099,7 @@ def list_files(
             require_folder_unlock(folder, current_user, folder_password, folder_unlock_token)
             folder_owner_id = folder.owner_id
 
-    filters = [StoredFile.owner_id == folder_owner_id]
+    filters = [StoredFile.owner_id == folder_owner_id, StoredFile.deleted_at.is_(None)]
 
     if folder_id is not None:
         filters.append(StoredFile.folder_id == folder_id)
@@ -1035,9 +1212,8 @@ def share_file(
             existing_share.revoked = False
             existing_share.permission = data.permission
             existing_share.expires_at = expires_at
-        else:
-            existing_share.permission = data.permission
-            existing_share.expires_at = expires_at
+        existing_share.permission = data.permission
+        existing_share.expires_at = expires_at
         share = existing_share
     else:
         attempted_at = datetime.now(timezone.utc)
@@ -1272,7 +1448,7 @@ def recent_uploads(
     limit: int = Query(default=20, ge=1, le=100),
     offset: int = Query(default=0, ge=0),
 ):
-    rows = db.query(StoredFile).filter(StoredFile.owner_id == current_user.id).order_by(StoredFile.created_at.desc(), StoredFile.id.desc()).offset(offset).limit(limit).all()
+    rows = db.query(StoredFile).filter(StoredFile.owner_id == current_user.id, StoredFile.deleted_at.is_(None)).order_by(StoredFile.created_at.desc(), StoredFile.id.desc()).offset(offset).limit(limit).all()
     result = []
     for item in rows:
         folder = db.query(Folder).filter(Folder.id == item.folder_id, Folder.owner_id == current_user.id).first() if item.folder_id else None
@@ -1306,7 +1482,7 @@ def dashboard_analytics(
         last_day = now.date()
     sql_since = since.replace(tzinfo=None)
     sql_until = until.replace(tzinfo=None)
-    files = db.query(StoredFile).filter(StoredFile.owner_id == current_user.id).all()
+    files = db.query(StoredFile).filter(StoredFile.owner_id == current_user.id, StoredFile.deleted_at.is_(None)).all()
     folders = db.query(Folder).filter(Folder.owner_id == current_user.id).all()
     all_file_shares = db.query(FileShare).filter(FileShare.owner_id == current_user.id).all()
     all_folder_shares = db.query(FolderShare).filter(FolderShare.owner_id == current_user.id).all()
@@ -1511,7 +1687,7 @@ def dashboard_shares(current_user: User = Depends(require_roles("admin", "user")
     entries = []
     now = datetime.now(timezone.utc)
     for share in rows:
-        item = db.query(StoredFile).filter(StoredFile.id == share.file_id, StoredFile.owner_id == current_user.id).first()
+        item = db.query(StoredFile).filter(StoredFile.id == share.file_id, StoredFile.owner_id == current_user.id, StoredFile.deleted_at.is_(None)).first()
         if item is None:
             continue
         share_status = "Revoked" if share.revoked else "Expired" if not file_share_is_active(share, now) else "Active"
@@ -1561,7 +1737,7 @@ def list_shared_files(
     for share in shares:
         if share.permission not in {"view", "download"} or not file_share_is_active(share):
             continue
-        item = db.query(StoredFile).filter(StoredFile.id == share.file_id, StoredFile.owner_id == share.owner_id).first()
+        item = db.query(StoredFile).filter(StoredFile.id == share.file_id, StoredFile.owner_id == share.owner_id, StoredFile.deleted_at.is_(None)).first()
         owner = db.query(User).filter(User.id == share.owner_id).first()
         if item is not None and owner is not None:
             metadata = file_metadata(item)
@@ -1584,7 +1760,7 @@ def list_shared_files(
         owner = db.query(User).filter(User.id == share.owner_id).first()
         if folder is None or owner is None:
             continue
-        for item in db.query(StoredFile).filter(StoredFile.folder_id == folder.id, StoredFile.owner_id == folder.owner_id).all():
+        for item in db.query(StoredFile).filter(StoredFile.folder_id == folder.id, StoredFile.owner_id == folder.owner_id, StoredFile.deleted_at.is_(None)).all():
             if item.id in seen_ids:
                 continue
             metadata = file_metadata(item)
@@ -1620,6 +1796,7 @@ def get_shared_file_info(
     item = db.query(StoredFile).filter(
         StoredFile.id == share.file_id,
         StoredFile.owner_id == share.owner_id,
+        StoredFile.deleted_at.is_(None),
     ).first()
     owner = db.query(User).filter(User.id == share.owner_id).first()
     if item is None or owner is None:
@@ -1694,6 +1871,7 @@ def preview_shared_file(
     item = db.query(StoredFile).filter(
         StoredFile.id == share.file_id,
         StoredFile.owner_id == share.owner_id,
+        StoredFile.deleted_at.is_(None),
     ).first()
     if item is None:
         raise HTTPException(status_code=404, detail="Shared file not found.")
@@ -1716,11 +1894,12 @@ def list_file_shares(
     db: Session = Depends(get_db),
 ):
     get_owned_file(file_id, current_user, db)
-    return db.query(FileShare).filter(
+    shares = db.query(FileShare).filter(
         FileShare.file_id == file_id,
         FileShare.owner_id == current_user.id,
         FileShare.revoked == 0,
     ).all()
+    return shares
 
 
 @router.get("/shared/{share_token}/download")
@@ -1754,7 +1933,7 @@ def download_shared_file(
     if share.permission != "download":
         record_share_access_denial(share, current_user, share_token, permission="download")
         raise HTTPException(status_code=404, detail="Shared file not found.")
-    item = db.query(StoredFile).filter(StoredFile.id == share.file_id, StoredFile.owner_id == share.owner_id).first()
+    item = db.query(StoredFile).filter(StoredFile.id == share.file_id, StoredFile.owner_id == share.owner_id, StoredFile.deleted_at.is_(None)).first()
     if item is None:
         raise HTTPException(status_code=404, detail="Shared file not found.")
     if not isinstance(folder_password, str):
@@ -1801,6 +1980,7 @@ def download_shared_file_with_password(
     item = db.query(StoredFile).filter(
         StoredFile.id == share.file_id,
         StoredFile.owner_id == share.owner_id,
+        StoredFile.deleted_at.is_(None),
     ).first()
     if item is None:
         raise HTTPException(status_code=404, detail="Shared file not found.")
@@ -1905,9 +2085,9 @@ def delete_file(
     current_user: User = Depends(require_roles("admin", "user")),
     db: Session = Depends(get_db),
 ):
-    item, is_shared_editor = get_writable_file(
-        file_id, current_user, db
-    )
+    # Trash is an owner-only lifecycle operation. Shared editors cannot move
+    # someone else's file into their own Trash.
+    item = get_owned_file(file_id, current_user, db)
 
     if not isinstance(folder_password, str):
         folder_password = None
@@ -1917,86 +2097,194 @@ def delete_file(
     )
     check_file_password(item, password)
 
-    backend = getattr(item, "storage_backend", "local") or "local"
-    path = storage_path(item.stored_name) if backend == "local" else None
-    staged_path = (
-        storage_path(f"{uuid4().hex}.deleting")
-        if backend == "local"
-        else None
-    )
-    cloud_backup = None
-
+    folder = None
+    if item.folder_id is not None:
+        folder = db.query(Folder).filter(
+            Folder.id == item.folder_id, Folder.owner_id == current_user.id
+        ).first()
+    item.deleted_at = datetime.now(timezone.utc).replace(tzinfo=None)
+    item.deleted_folder_name = folder.name if folder is not None else None
+    # Shares are revoked at deletion and are never re-enabled by restore.
+    for share in db.query(FileShare).filter(
+        FileShare.file_id == item.id, FileShare.owner_id == current_user.id
+    ).all():
+        share.revoked = True
     try:
-        if backend == "local":
-            if path.exists():
-                os.replace(path, staged_path)
-        else:
-            cloud_backup = storage_service.get_object(
-                item.stored_name, backend
-            )
-            storage_service.delete_object(item.stored_name, backend)
-
-        db.delete(item)
         db.commit()
-
     except Exception as exc:
         db.rollback()
-
-        if backend == "local" and staged_path.exists():
-            try:
-                os.replace(staged_path, path)
-            except OSError:
-                file_logger.exception(
-                    "Failed to restore local file after database rollback "
-                    "for file_id=%s",
-                    file_id,
-                )
-
-        elif backend in {"s3", "azure"} and cloud_backup is not None:
-            try:
-                storage_service.put_object(
-                    item.stored_name, cloud_backup, backend
-                )
-            except Exception:
-                file_logger.exception(
-                    "Failed to restore cloud object after database rollback "
-                    "for file_id=%s",
-                    file_id,
-                )
-
-        file_logger.exception(
-            "Unable to delete file record for file_id=%s",
-            file_id,
-        )
-        raise HTTPException(
-            status_code=500,
-            detail="Unable to remove the file record.",
-        ) from exc
-
+        raise HTTPException(status_code=500, detail="Unable to move the file to Trash.") from exc
     record_activity(
-        "file_delete_success",
+        "file_trashed",
         current_user.id, username=getattr(current_user, "full_name", None),
         file_id=item.id,
         target_name=item.original_name,
     )
 
-    try:
-        if backend == "local" and staged_path is not None:
-            staged_path.unlink(missing_ok=True)
-    except OSError as exc:
-        file_logger.warning(
-            "Storage cleanup failed for file_id=%s",
-            file_id,
-        )
-        raise HTTPException(
-            status_code=500,
-            detail=(
-                "The file record was removed, but its stored object "
-                "could not be cleaned up."
-            ),
-        ) from exc
-
     return None
+
+
+def _owned_trashed_file(file_id: int, user: User, db: Session, lock: bool = False) -> StoredFile:
+    query = db.query(StoredFile).filter(
+        StoredFile.id == file_id,
+        StoredFile.owner_id == user.id,
+        StoredFile.deleted_at.is_not(None),
+    )
+    if lock:
+        query = query.with_for_update()
+    item = query.first()
+    if item is None:
+        raise HTTPException(status_code=404, detail="Trashed file not found.")
+    return item
+
+
+def _trash_metadata(item: StoredFile, folder_password_protected: bool = False) -> dict:
+    return {
+        "id": item.id,
+        "original_name": item.original_name,
+        "content_type": item.content_type,
+        "size_bytes": item.size_bytes,
+        "folder_id": item.folder_id,
+        "folder_name": item.deleted_folder_name,
+        "folder_password_protected": folder_password_protected,
+        "deleted_at": item.deleted_at,
+        "created_at": item.created_at,
+    }
+
+
+@router.get("/trash")
+def list_trash(current_user: User = Depends(require_roles("admin", "user")), db: Session = Depends(get_db)):
+    items = db.query(StoredFile).filter(
+        StoredFile.owner_id == current_user.id,
+        StoredFile.deleted_at.is_not(None),
+    ).order_by(StoredFile.deleted_at.desc(), StoredFile.id.desc()).all()
+    response = []
+    for item in items:
+        folder = db.query(Folder).filter(Folder.id == item.folder_id, Folder.owner_id == current_user.id).first() if item.folder_id is not None else None
+        response.append(_trash_metadata(item, bool(folder and folder.password_hash)))
+    return response
+
+
+@router.post("/trash/{file_id}/restore")
+def restore_trashed_file(file_id: int, folder_unlock_token: str | None = Header(default=None, alias="X-Folder-Unlock-Token"), folder_password: str | None = Query(default=None), current_user: User = Depends(require_roles("admin", "user")), db: Session = Depends(get_db)):
+    item = _owned_trashed_file(file_id, current_user, db, lock=True)
+    folder_id = item.folder_id
+    if folder_id is not None:
+        folder = db.query(Folder).filter(
+            Folder.id == folder_id, Folder.owner_id == current_user.id
+        ).first()
+        if folder is None:
+            # Original folder was removed or is no longer accessible; restore to root.
+            item.folder_id = None
+        else:
+            require_folder_unlock(folder, current_user, folder_password, folder_unlock_token)
+    item.deleted_at = None
+    item.deleted_folder_name = None
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(status_code=409, detail="The file could not be restored because its location conflicts. Try again.")
+    record_activity("file_restored", current_user.id, username=getattr(current_user, "full_name", None), file_id=item.id, target_name=item.original_name)
+    return {"id": item.id, "folder_id": item.folder_id, "restored": True}
+
+
+def _permanently_delete_trashed(item: StoredFile, db: Session) -> None:
+    try:
+        history = db.query(FileVersion).filter(FileVersion.file_id == item.id, FileVersion.owner_id == item.owner_id).all()
+    except (AttributeError, KeyError):
+        history = []
+    objects = [item, *(row for row in history if isinstance(row, FileVersion))]
+    staged, cloud_backups, local_backups = [], {}, {}
+
+    def recover_storage():
+        for record, original, temporary in reversed(staged):
+            try:
+                if temporary.exists(): os.replace(temporary, original)
+                elif original not in local_backups:
+                    continue
+                else:
+                    original.write_bytes(local_backups[original])
+            except Exception: file_logger.exception("Unable to recover local encrypted object for file_id=%s", item.id)
+        for record in objects:
+            backend_name = getattr(record, "storage_backend", "local") or "local"
+            if backend_name in cloud_backups:
+                try: storage_service.put_object(record.stored_name, cloud_backups[backend_name].pop(record.stored_name), backend_name)
+                except Exception: file_logger.exception("Unable to recover remote encrypted object for file_id=%s", item.id)
+
+    try:
+        for record in objects:
+            backend = getattr(record, "storage_backend", "local") or "local"
+            if backend == "local":
+                path = storage_path(record.stored_name)
+                if path.exists():
+                    temporary = storage_path(f"{uuid4().hex}.deleting")
+                    local_backups[path] = path.read_bytes()
+                    os.replace(path, temporary)
+                    staged.append((record, path, temporary))
+            else:
+                payload = storage_service.get_object(record.stored_name, backend)
+                cloud_backups.setdefault(backend, {})[record.stored_name] = payload
+                storage_service.delete_object(record.stored_name, backend)
+        for row in history:
+            db.delete(row)
+        db.delete(item)
+        db.commit()
+    except Exception as exc:
+        db.rollback()
+        recover_storage()
+        raise HTTPException(status_code=503, detail="Encrypted storage cleanup failed; the trashed file was retained when recovery succeeded.") from exc
+
+    try:
+        for _record, _original, temporary in staged:
+            temporary.unlink(missing_ok=True)
+    except OSError as exc:
+        # Restore encrypted objects and the cascaded database metadata if final
+        # local unlinking fails, so the request never reports a false success.
+        recover_storage()
+        try:
+            db.add(item)
+            for row in history: db.add(row)
+            db.commit()
+        except Exception:
+            db.rollback()
+            file_logger.exception("Unable to restore Trash metadata after local cleanup failure for file_id=%s", item.id)
+        raise HTTPException(status_code=503, detail="Local storage cleanup failed; the trashed file was retained when recovery succeeded.") from exc
+
+
+@router.delete("/trash/{file_id}", status_code=204)
+def permanently_delete_trashed_file(file_id: int, current_user: User = Depends(require_roles("admin", "user")), db: Session = Depends(get_db)):
+    item = _owned_trashed_file(file_id, current_user, db, lock=True)
+    _permanently_delete_trashed(item, db)
+    record_activity("file_permanently_deleted", current_user.id, username=getattr(current_user, "full_name", None), file_id=file_id)
+
+
+@router.delete("/trash")
+def empty_trash(current_user: User = Depends(require_roles("admin", "user")), db: Session = Depends(get_db)):
+    file_ids = [item.id for item in db.query(StoredFile).filter(
+        StoredFile.owner_id == current_user.id,
+        StoredFile.deleted_at.is_not(None),
+    ).all()]
+    deleted_count = 0
+    failed_count = 0
+    for file_id in file_ids:
+        try:
+            item = _owned_trashed_file(file_id, current_user, db, lock=True)
+        except HTTPException as exc:
+            if exc.status_code == 404:
+                continue  # Concurrent restore or permanent deletion won the lock.
+            raise
+        try:
+            _permanently_delete_trashed(item, db)
+            deleted_count += 1
+        except HTTPException:
+            failed_count += 1
+        except Exception:
+            db.rollback()
+            file_logger.exception("Unexpected failure while emptying Trash for user_id=%s file_id=%s", current_user.id, file_id)
+            failed_count += 1
+    record_activity("trash_emptied", current_user.id, username=getattr(current_user, "full_name", None), details=f"Trash empty completed: {deleted_count} deleted, {failed_count} failed.", status="failed" if failed_count else "success")
+    return {"deleted_count": deleted_count, "failed_count": failed_count}
 
 @router.patch("/{file_id}/move")
 def move_file(

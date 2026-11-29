@@ -9,11 +9,13 @@ from app.routes_admin import router as admin_router
 from app.routes_platform_settings import router as platform_settings_router
 from app.routes_key_rotation import router as key_rotation_router
 from app.routes_monitoring import router as monitoring_router
+from app.routes_user_settings import router as user_settings_router
 
 load_dotenv(Path(__file__).resolve().parents[1] / ".env")
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from starlette.middleware.sessions import SessionMiddleware
+from sqlalchemy import text
 
 from app.database import (
     Base,
@@ -34,6 +36,9 @@ from app.schema_migrations import (
     ensure_folder_share_email_columns,
     ensure_milestone2_columns,
     ensure_share_expiry_reminder_columns,
+    ensure_trash_columns,
+    ensure_session_version_column,
+    ensure_file_version_columns,
 )
 
 
@@ -43,6 +48,16 @@ def _run_expiry_reminder_cycle() -> None:
     with Session(mysql_engine) as db:
         create_expiry_reminders(db)
         send_file_share_expiry_reminders(db)
+
+
+def configured_cors_origins() -> list[str]:
+    configured = os.getenv("CORS_ALLOWED_ORIGINS", "").strip()
+    if configured:
+        return list(dict.fromkeys(origin.strip().rstrip("/") for origin in configured.split(",") if origin.strip()))
+    frontend_url = os.getenv("FRONTEND_URL", "").strip().rstrip("/")
+    if frontend_url:
+        return [frontend_url]
+    return ["http://localhost:5173", "http://127.0.0.1:5173"]
 
 
 async def _expiry_reminder_loop() -> None:
@@ -75,6 +90,9 @@ async def lifespan(app: FastAPI):
     ensure_milestone2_columns()
     ensure_share_expiry_reminder_columns()
     ensure_folder_share_email_columns()
+    ensure_trash_columns()
+    ensure_session_version_column()
+    ensure_file_version_columns()
     expiry_reminder_task = asyncio.create_task(_expiry_reminder_loop())
 
     try:
@@ -107,10 +125,7 @@ app.add_middleware(
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[
-        "http://localhost:5173",
-        "http://127.0.0.1:5173",
-    ],
+    allow_origins=configured_cors_origins(),
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -125,6 +140,7 @@ app.include_router(admin_router)
 app.include_router(platform_settings_router)
 app.include_router(key_rotation_router)
 app.include_router(monitoring_router)
+app.include_router(user_settings_router)
 
 @app.get("/")
 def home():
@@ -133,4 +149,30 @@ def home():
 
 @app.get("/health")
 def health():
+    """Liveness probe: the process is serving requests."""
     return {"status": "healthy"}
+
+
+@app.get("/ready")
+def readiness():
+    """Readiness probe: all mandatory external data services respond."""
+    checks = {}
+    try:
+        with mysql_engine.connect() as connection:
+            connection.execute(text("SELECT 1"))
+        checks["mysql"] = "healthy"
+    except Exception:
+        checks["mysql"] = "unavailable"
+    try:
+        mongo_client.admin.command("ping")
+        checks["mongodb"] = "healthy"
+    except Exception:
+        checks["mongodb"] = "unavailable"
+    try:
+        redis_client.ping()
+        checks["redis"] = "healthy"
+    except Exception:
+        checks["redis"] = "unavailable"
+    if any(status != "healthy" for status in checks.values()):
+        raise HTTPException(status_code=503, detail={"status": "not_ready", "services": checks})
+    return {"status": "ready", "services": checks}

@@ -139,6 +139,41 @@ test("normal user dashboard initializes", async ({ page }) => {
   expect(browserConsoleErrors).toBe(0);
 });
 
+test("normal user delete confirmation sends the selected file ID to the Trash endpoint", async ({ page }) => {
+  await prepareUser(page);
+  let trashed = false;
+  let deleteRequest;
+  await page.route(`${backend}/files`, async (route) => route.fulfill({
+    status: 200,
+    contentType: "application/json",
+    body: JSON.stringify(trashed ? [] : [{
+      id: 4701,
+      original_name: "delete-me.txt",
+      content_type: "text/plain",
+      size_bytes: 20,
+      created_at: "2026-11-28T10:00:00Z",
+      folder_id: null,
+      is_password_protected: false,
+      is_parent_folder_password_protected: false,
+      is_shared: false,
+    }]),
+  }));
+  await page.route(`${backend}/files/4701`, async (route) => {
+    deleteRequest = route.request();
+    trashed = true;
+    return route.fulfill({ status: 204, body: "" });
+  });
+
+  await page.goto("/dashboard/files");
+  await expect(page.getByText("delete-me.txt", { exact: true })).toBeVisible();
+  await page.getByRole("button", { name: "Delete", exact: true }).click();
+  await page.getByRole("dialog", { name: "Delete file?" }).getByRole("button", { name: "Delete file" }).click();
+
+  await expect.poll(() => deleteRequest?.method()).toBe("DELETE");
+  expect(deleteRequest.url()).toBe(`${backend}/files/4701`);
+  await expect(page.getByText("delete-me.txt", { exact: true })).toHaveCount(0);
+});
+
 test("normal user can upload a file without password protection", async ({ page }) => {
   await prepareUser(page);
   await page.goto("/dashboard/files");

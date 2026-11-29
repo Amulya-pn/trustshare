@@ -1,6 +1,8 @@
 
 import os
 import logging
+import secrets
+from datetime import datetime, timedelta, timezone
 from urllib.parse import quote
 
 
@@ -21,9 +23,10 @@ from app.auth import (
     hash_password,
     ROLE_USER,
     verify_password,
+    TOKEN_MINUTES,
 )
 from app.rate_limit import enforce_auth_rate_limit
-from app.models import User, LinkedProvider
+from app.models import AuthSession, User, LinkedProvider
 from app.gmail_service import save_gmail_credential
 from app.schemas import LoginRequest, RegisterRequest, TokenResponse, UserResponse
 
@@ -65,9 +68,27 @@ GOOGLE_GMAIL_REDIRECT_URI = os.getenv(
 # Common helpers
 # ---------------------------------------------------------
 
-def token_response(user: User) -> dict:
+def _create_session(user: User, request: Request, db: Session) -> str:
+    session_id = secrets.token_urlsafe(27)
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    db.add(AuthSession(
+        session_id=session_id,
+        user_id=user.id,
+        user_agent=(request.headers.get("user-agent") or "")[:512] or None,
+        ip_address=client_address(request),
+        created_at=now,
+        last_active_at=now,
+        expires_at=now + timedelta(minutes=TOKEN_MINUTES),
+    ))
+    db.commit()
+    record_activity("session_created", user.id, username=getattr(user, "full_name", None), ip_address=client_address(request))
+    return session_id
+
+
+def token_response(user: User, request: Request, db: Session) -> dict:
+    session_id = _create_session(user, request, db)
     return {
-        "access_token": create_access_token(user),
+        "access_token": create_access_token(user, session_id),
         "token_type": "bearer",
         "user": {
             "id": user.id,
@@ -118,8 +139,9 @@ def log_oauth_failure(request: Request, flow: str, exc: Exception):
     )
 
 
-def oauth_success_redirect(user: User):
-    access_token = create_access_token(user)
+def oauth_success_redirect(user: User, request: Request, db: Session):
+    session_id = _create_session(user, request, db)
+    access_token = create_access_token(user, session_id)
 
     callback_url = (
         f"{FRONTEND_URL}/auth/callback"
@@ -182,7 +204,7 @@ def register(
         ) from exc
 
     record_activity("registration_success", user.id, username=getattr(user, "full_name", None))
-    return token_response(user)
+    return token_response(user, request, db)
 
 
 
@@ -223,7 +245,7 @@ def login(
         )
 
     record_activity("login_success", user.id, username=getattr(user, "full_name", None), provider="local", ip_address=client_address(request))
-    return token_response(user)
+    return token_response(user, request, db)
 
 
 @router.get("/me", response_model=UserResponse)
@@ -256,7 +278,18 @@ def get_me(
 def logout(
     request: Request,
     current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
 ):
+    session_id = getattr(current_user, "_session_id", None)
+    if session_id:
+        session = db.query(AuthSession).filter(
+            AuthSession.session_id == session_id,
+            AuthSession.user_id == current_user.id,
+            AuthSession.revoked_at.is_(None),
+        ).first()
+        if session is not None:
+            session.revoked_at = datetime.now(timezone.utc).replace(tzinfo=None)
+            db.commit()
     record_activity(
         "logout",
         current_user.id,
@@ -545,7 +578,7 @@ async def google_callback(
             )
 
     record_activity("login_success", user.id, username=getattr(user, "full_name", None), provider="google", ip_address=client_address(request))
-    return oauth_success_redirect(user)
+    return oauth_success_redirect(user, request, db)
 
 
 # ---------------------------------------------------------
@@ -646,7 +679,7 @@ async def microsoft_callback(
                 provider="microsoft",
                 ip_address=client_address(request),
             )
-            return oauth_success_redirect(linked_user)
+            return oauth_success_redirect(linked_user, request, db)
 
     primary_user = (
         db.query(User)
@@ -665,7 +698,7 @@ async def microsoft_callback(
             provider="microsoft",
             ip_address=client_address(request),
         )
-        return oauth_success_redirect(primary_user)
+        return oauth_success_redirect(primary_user, request, db)
 
     user = (
         db.query(User)
@@ -696,7 +729,7 @@ async def microsoft_callback(
             ) from exc
 
         record_activity("login_success", user.id, username=getattr(user, "full_name", None), provider="microsoft", ip_address=client_address(request))
-        return oauth_success_redirect(user)
+        return oauth_success_redirect(user, request, db)
 
     if user.auth_provider == "microsoft":
         if (
@@ -731,7 +764,7 @@ async def microsoft_callback(
         )
 
     record_activity("login_success", user.id, username=getattr(user, "full_name", None), provider="microsoft", ip_address=client_address(request))
-    return oauth_success_redirect(user)
+    return oauth_success_redirect(user, request, db)
 
 
 # ---------------------------------------------------------

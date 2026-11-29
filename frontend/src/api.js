@@ -1,8 +1,8 @@
 
 import axios from "axios";
 
-const API_BASE_URL =
-  import.meta.env.VITE_API_URL || "http://localhost:8000";
+const configuredApiUrl = import.meta.env.VITE_API_URL?.trim();
+const API_BASE_URL = (configuredApiUrl || (import.meta.env.DEV ? "http://localhost:8000" : "")).replace(/\/+$/, "");
 
 const api = axios.create({
   baseURL: API_BASE_URL,
@@ -108,6 +108,27 @@ export async function getSecurityStatus() {
   return response.data;
 }
 
+export async function getSecurityOverview() { return (await api.get("/security/overview")).data; }
+export async function changeAccountPassword(data) { return (await api.post("/security/password", data)).data; }
+export async function listAccountSessions() { return (await api.get("/security/sessions")).data; }
+export async function revokeAccountSession(sessionId) { return (await api.delete(`/security/sessions/${encodeURIComponent(sessionId)}`)).data; }
+export async function revokeOtherSessions() { return (await api.post("/security/sessions/revoke-others")).data; }
+export async function revokeAllSessions() { return (await api.post("/security/sessions/revoke-all")).data; }
+export async function getSecurityActivity({ category = "all", limit = 50, offset = 0 } = {}) { return (await api.get("/security/activity", { params: { category, limit, offset } })).data; }
+export async function getSecurityAlerts({ limit = 50, offset = 0, unreadOnly = false } = {}) { return (await api.get("/security/alerts", { params: { limit, offset, unread_only: unreadOnly } })).data; }
+export async function markSecurityAlertRead(notificationId) { return (await api.post(`/security/alerts/${encodeURIComponent(notificationId)}/read`)).data; }
+export async function markAllSecurityAlertsRead() { return (await api.post("/security/alerts/read-all")).data; }
+export async function getSharingSecurity() { return (await api.get("/security/sharing")).data; }
+
+export async function getAccountSettings() { return (await api.get("/account")).data; }
+export async function updateAccountProfile(fullName) { return (await api.patch("/account/profile", { full_name: fullName })).data; }
+export async function updateUserPreferences(preferences) { return (await api.put("/account/preferences", { preferences })).data; }
+export async function resetUserPreferences() { return (await api.post("/account/preferences/reset")).data; }
+export async function exportAccountData() { return (await api.get("/account/export", { responseType: "blob" })).data; }
+export async function getAccountDeletionRequest() { return (await api.get("/account/deletion-request")).data; }
+export async function submitAccountDeletionRequest(data) { return (await api.post("/account/deletion-request", data)).data; }
+export async function cancelAccountDeletionRequest(requestId) { return (await api.delete(`/account/deletion-request/${encodeURIComponent(requestId)}`)).data; }
+
 // Files
 export async function listFiles(folderId = null, folderUnlockToken = null) {
   const params = {};
@@ -178,6 +199,34 @@ export async function uploadFile(
   });
 
   return response.data;
+}
+
+export async function listFileVersions(fileId) {
+  return (await api.get(`/files/${fileId}/versions`)).data;
+}
+
+export async function uploadFileVersion(fileId, file, password = null, folderPassword = null, folderUnlockToken = null) {
+  const form = new FormData();
+  form.append("file", file);
+  if (password) form.append("password", password);
+  const headers = folderUnlockToken ? { "X-Folder-Unlock-Token": folderUnlockToken } : undefined;
+  return (await api.post(`/files/${fileId}/versions`, form, {
+    params: folderPassword ? { folder_password: folderPassword } : undefined,
+    headers,
+  })).data;
+}
+
+export async function downloadFileVersion(fileId, versionId, password = null, folderUnlockToken = null, folderPassword = null) {
+  return api.post(`/files/${fileId}/versions/${versionId}/download`, {
+    ...(password ? { password } : {}),
+    ...(folderUnlockToken ? { folder_unlock_token: folderUnlockToken } : {}),
+    ...(folderPassword ? { folder_password: folderPassword } : {}),
+  }, { responseType: "blob" });
+}
+
+export async function restoreFileVersion(fileId, versionId, folderUnlockToken = null) {
+  const headers = folderUnlockToken ? { "X-Folder-Unlock-Token": folderUnlockToken } : undefined;
+  return (await api.post(`/files/${fileId}/versions/${versionId}/restore`, {}, { headers })).data;
 }
 
 export async function downloadFile(
@@ -300,6 +349,24 @@ export async function deleteFile(
     params: Object.keys(params).length ? params : undefined,
     headers,
   });
+}
+
+export async function listTrash() {
+  return (await api.get("/files/trash")).data;
+}
+
+export async function restoreTrashedFile(fileId, folderUnlockToken = null) {
+  return (await api.post(`/files/trash/${fileId}/restore`, null, {
+    headers: folderUnlockToken ? { "X-Folder-Unlock-Token": folderUnlockToken } : undefined,
+  })).data;
+}
+
+export async function permanentlyDeleteTrashedFile(fileId) {
+  await api.delete(`/files/trash/${fileId}`);
+}
+
+export async function emptyTrash() {
+  return (await api.delete("/files/trash")).data;
 }
 
 export async function moveFile(

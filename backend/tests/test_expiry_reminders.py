@@ -284,6 +284,9 @@ class ExpirySchedulerLoopTests(unittest.IsolatedAsyncioTestCase):
              patch("app.main.ensure_milestone2_columns") as milestone_migration, \
              patch("app.main.ensure_share_expiry_reminder_columns") as reminder_migration, \
              patch("app.main.ensure_folder_share_email_columns") as folder_email_migration, \
+             patch("app.main.ensure_trash_columns") as trash_migration, \
+             patch("app.main.ensure_session_version_column") as session_migration, \
+             patch("app.main.ensure_file_version_columns") as file_version_migration, \
              patch("app.main._expiry_reminder_loop", new=waiting_worker), \
              patch("app.main.mysql_engine.dispose") as mysql_dispose, \
              patch("app.main.mongo_client.close") as mongo_close, \
@@ -297,6 +300,9 @@ class ExpirySchedulerLoopTests(unittest.IsolatedAsyncioTestCase):
         milestone_migration.assert_called_once()
         reminder_migration.assert_called_once()
         folder_email_migration.assert_called_once()
+        trash_migration.assert_called_once()
+        session_migration.assert_called_once()
+        file_version_migration.assert_called_once()
         mysql_dispose.assert_called_once()
         mongo_close.assert_called_once()
         redis_close.assert_called_once()

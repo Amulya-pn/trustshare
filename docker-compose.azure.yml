@@ -1,0 +1,191 @@
+services:
+  mysql:
+    image: mysql:8.4
+    restart: unless-stopped
+    environment:
+      MYSQL_DATABASE: ${MYSQL_DATABASE:?Set MYSQL_DATABASE in .env.azure}
+      MYSQL_USER: ${MYSQL_USER:?Set MYSQL_USER in .env.azure}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:?Set MYSQL_PASSWORD in .env.azure}
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?Set MYSQL_ROOT_PASSWORD in .env.azure}
+    volumes:
+      - mysql_data_azure:/var/lib/mysql
+    networks:
+      - trustshare_private
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 --silent"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 40s
+
+  mongodb:
+    image: mongo:7
+    restart: unless-stopped
+    environment:
+      MONGO_INITDB_ROOT_USERNAME: ${MONGODB_ROOT_USER:?Set MONGODB_ROOT_USER in .env.azure}
+      MONGO_INITDB_ROOT_PASSWORD: ${MONGODB_ROOT_PASSWORD:?Set MONGODB_ROOT_PASSWORD in .env.azure}
+      MONGO_INITDB_DATABASE: ${MONGODB_DB:-trustshare}
+      MONGODB_APP_USER: ${MONGODB_APP_USER:?Set MONGODB_APP_USER in .env.azure}
+      MONGODB_APP_PASSWORD: ${MONGODB_APP_PASSWORD:?Set MONGODB_APP_PASSWORD in .env.azure}
+    volumes:
+      - mongodb_data_azure:/data/db
+      - mongodb_config_azure:/data/configdb
+      - ./backend/mongo-init/01-create-app-user.sh:/docker-entrypoint-initdb.d/01-create-app-user.sh:ro
+    networks:
+      - trustshare_private
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - >-
+          mongosh --quiet --host 127.0.0.1
+          --username "$${MONGO_INITDB_ROOT_USERNAME}"
+          --password "$${MONGO_INITDB_ROOT_PASSWORD}"
+          --authenticationDatabase admin
+          --eval "db.adminCommand('ping').ok" >/dev/null
+      interval: 10s
+      timeout: 8s
+      retries: 12
+      start_period: 40s
+
+  redis:
+    image: redis:7
+    restart: unless-stopped
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?Set REDIS_PASSWORD in .env.azure}
+    command:
+      - sh
+      - -c
+      - exec redis-server --appendonly yes --requirepass "$${REDIS_PASSWORD}"
+    volumes:
+      - redis_data_azure:/data
+    networks:
+      - trustshare_private
+    healthcheck:
+      test: ["CMD-SHELL", "REDISCLI_AUTH=\"$${REDIS_PASSWORD}\" redis-cli ping | grep -q PONG"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 10s
+
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    environment:
+      PORT: "8000"
+      FORWARDED_ALLOW_IPS: 172.30.250.2
+      MYSQL_HOST: mysql
+      MYSQL_PORT: "3306"
+      MYSQL_DATABASE: ${MYSQL_DATABASE:?Set MYSQL_DATABASE in .env.azure}
+      MYSQL_USER: ${MYSQL_USER:?Set MYSQL_USER in .env.azure}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:?Set MYSQL_PASSWORD in .env.azure}
+      MONGODB_URI: mongodb://${MONGODB_APP_USER:?Set MONGODB_APP_USER in .env.azure}:${MONGODB_APP_PASSWORD:?Set MONGODB_APP_PASSWORD in .env.azure}@mongodb:27017/${MONGODB_DB:-trustshare}?authSource=${MONGODB_DB:-trustshare}
+      MONGODB_DB: ${MONGODB_DB:-trustshare}
+      REDIS_URL: redis://:${REDIS_PASSWORD:?Set REDIS_PASSWORD in .env.azure}@redis:6379/0
+      JWT_SECRET_KEY: ${JWT_SECRET_KEY:?Set JWT_SECRET_KEY in .env.azure}
+      JWT_ALGORITHM: ${JWT_ALGORITHM:-HS256}
+      ACCESS_TOKEN_EXPIRE_MINUTES: ${ACCESS_TOKEN_EXPIRE_MINUTES:-30}
+      FILE_KEY_ENCRYPTION_KEY: ${FILE_KEY_ENCRYPTION_KEY:?Set FILE_KEY_ENCRYPTION_KEY in .env.azure}
+      FILE_KEY_ENCRYPTION_KEYS: ${FILE_KEY_ENCRYPTION_KEYS:-}
+      FILE_KEY_ENCRYPTION_ACTIVE_KEY_ID: ${FILE_KEY_ENCRYPTION_ACTIVE_KEY_ID:-}
+      FILE_STORAGE_BACKEND: local
+      FRONTEND_URL: ${FRONTEND_URL:-https://trustshare-ten.vercel.app}
+      CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:-https://trustshare-ten.vercel.app}
+      SESSION_COOKIE_SECURE: "true"
+      ALLOW_LEGACY_PLAINTEXT_DOWNLOADS: "false"
+      AUTH_RATE_LIMIT_MAX_ATTEMPTS: ${AUTH_RATE_LIMIT_MAX_ATTEMPTS:-5}
+      AUTH_RATE_LIMIT_WINDOW_SECONDS: ${AUTH_RATE_LIMIT_WINDOW_SECONDS:-300}
+      SHARE_EXPIRY_REMINDER_INTERVAL_SECONDS: ${SHARE_EXPIRY_REMINDER_INTERVAL_SECONDS:-60}
+      MAX_UPLOAD_SIZE_BYTES: ${MAX_UPLOAD_SIZE_BYTES:-104857600}
+      USER_STORAGE_QUOTA_BYTES: ${USER_STORAGE_QUOTA_BYTES:-4294967296}
+      ALLOWED_FILE_EXTENSIONS: ${ALLOWED_FILE_EXTENSIONS:-.pdf,.doc,.docx,.txt,.ppt,.pptx,.xls,.xlsx,.csv,.png,.jpg,.jpeg,.gif,.webp,.svg,.zip}
+      FAILED_LOGIN_THRESHOLD: ${FAILED_LOGIN_THRESHOLD:-5}
+      DOWNLOAD_THRESHOLD: ${DOWNLOAD_THRESHOLD:-20}
+      UNAUTHORIZED_THRESHOLD: ${UNAUTHORIZED_THRESHOLD:-3}
+      EXPIRED_LINK_THRESHOLD: ${EXPIRED_LINK_THRESHOLD:-3}
+      REVOKED_LINK_THRESHOLD: ${REVOKED_LINK_THRESHOLD:-3}
+      SECURITY_ALERT_ADMIN_IDS: ${SECURITY_ALERT_ADMIN_IDS:-}
+      GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-}
+      GOOGLE_CLIENT_SECRET: ${GOOGLE_CLIENT_SECRET:-}
+      GOOGLE_REDIRECT_URI: ${GOOGLE_REDIRECT_URI:-}
+      GOOGLE_GMAIL_REDIRECT_URI: ${GOOGLE_GMAIL_REDIRECT_URI:-}
+      GOOGLE_TOKEN_ENCRYPTION_KEY: ${GOOGLE_TOKEN_ENCRYPTION_KEY:-}
+      MICROSOFT_CLIENT_ID: ${MICROSOFT_CLIENT_ID:-}
+      MICROSOFT_CLIENT_SECRET: ${MICROSOFT_CLIENT_SECRET:-}
+      MICROSOFT_REDIRECT_URI: ${MICROSOFT_REDIRECT_URI:-}
+      MICROSOFT_LINK_REDIRECT_URI: ${MICROSOFT_LINK_REDIRECT_URI:-}
+      SMTP_HOST: ${SMTP_HOST:-}
+      SMTP_PORT: ${SMTP_PORT:-587}
+      SMTP_USERNAME: ${SMTP_USERNAME:-}
+      SMTP_PASSWORD: ${SMTP_PASSWORD:-}
+      SMTP_FROM: ${SMTP_FROM:-}
+      SMTP_USE_TLS: ${SMTP_USE_TLS:-true}
+      SMTP_USE_SSL: ${SMTP_USE_SSL:-false}
+      SECURITY_ALERT_EMAILS: ${SECURITY_ALERT_EMAILS:-}
+    volumes:
+      - uploads_data_azure:/app/uploads
+    networks:
+      - trustshare_private
+    depends_on:
+      mysql:
+        condition: service_healthy
+      mongodb:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:8000:8000"
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - from urllib.request import urlopen; urlopen('http://127.0.0.1:8000/health', timeout=3)
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      start_period: 180s
+
+  caddy:
+    image: caddy:2.11.9-alpine
+    restart: unless-stopped
+    environment:
+      API_DOMAIN: ${API_DOMAIN:?Set API_DOMAIN in .env.azure}
+      ACME_EMAIL: ${ACME_EMAIL:?Set ACME_EMAIL in .env.azure}
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - ./Caddyfile.azure:/etc/caddy/Caddyfile:ro
+      - caddy_data_azure:/data
+      - caddy_config_azure:/config
+    networks:
+      trustshare_private:
+        ipv4_address: 172.30.250.2
+    depends_on:
+      backend:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "caddy", "validate", "--config", "/etc/caddy/Caddyfile", "--adapter", "caddyfile"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 10s
+
+networks:
+  trustshare_private:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.30.250.0/24
+
+volumes:
+  mysql_data_azure:
+  mongodb_data_azure:
+  mongodb_config_azure:
+  redis_data_azure:
+  uploads_data_azure:
+  caddy_data_azure:
+  caddy_config_azure:
