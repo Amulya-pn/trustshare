@@ -792,6 +792,8 @@ function AuthCallback() {
     startedRef.current = true;
 
     async function completeSignIn() {
+      const isGoogleLinkSuccess =
+        new URLSearchParams(window.location.search).get("google_link") === "success";
       const fragment = new URLSearchParams(
         window.location.hash.startsWith("#")
           ? window.location.hash.slice(1)
@@ -824,7 +826,9 @@ function AuthCallback() {
 
         const destination = user.role === "super_admin"
           ? "/admin"
-          : consumePostLoginPath("/dashboard");
+          : isGoogleLinkSuccess
+            ? "/dashboard/settings?google_link=success"
+            : consumePostLoginPath("/dashboard");
         navigate(destination, { replace: true });
       } catch (error) {
         clearSession();

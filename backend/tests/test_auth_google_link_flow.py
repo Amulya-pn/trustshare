@@ -158,6 +158,8 @@ class FakeGoogleClient:
         }
 
     async def _authorize_access_token(self, request):
+        if request.query_params.get("error"):
+            raise OAuthError(request.query_params.get("error"))
         state = request.query_params.get("state")
         if self.reject_state or not state or f"_state_google_{state}" not in request.session:
             raise OAuthError("state_mismatch")
@@ -250,6 +252,7 @@ class GoogleLinkFlowTests(unittest.TestCase):
         state = self.google.state
         response = self.callback(state)
         self.assertEqual(response.status_code, 302, response.text)
+        self.assertIn("/auth/callback?google_link=success#token=", response.headers["location"])
         self.assertEqual(self.user.provider_subject, "google-subject-1")
         self.assertEqual(self.user.auth_provider, "google")
         self.assertTrue(self.db.committed)
@@ -273,11 +276,8 @@ class GoogleLinkFlowTests(unittest.TestCase):
 
         response = self.callback(state)
 
-        self.assertEqual(response.status_code, 409)
-        self.assertEqual(
-            response.json()["detail"],
-            "This Google account could not be linked because it is already assigned to an account.",
-        )
+        self.assertEqual(response.status_code, 302)
+        self.assertIn("google_link=already_linked", response.headers["location"])
         self.assertEqual(self.db.rollback_count, 1)
         self.assertIsNone(self.user.provider_subject)
         self.assertEqual(self.user.auth_provider, "local")
@@ -302,7 +302,8 @@ class GoogleLinkFlowTests(unittest.TestCase):
         _, state = self.launch_and_continue()
         self.redis.now += routes_auth.GOOGLE_LINK_TRANSACTION_TTL_SECONDS + 1
         expired = self.callback(state)
-        self.assertEqual(expired.status_code, 410)
+        self.assertEqual(expired.status_code, 302)
+        self.assertIn("google_link=failed", expired.headers["location"])
         self.assertEqual(self.user.provider_subject, None)
 
         self.redis.now = 1000
@@ -310,15 +311,29 @@ class GoogleLinkFlowTests(unittest.TestCase):
         first = self.callback(state)
         replay = self.callback(state)
         self.assertEqual(first.status_code, 302)
-        self.assertNotEqual(replay.status_code, 302)
+        self.assertEqual(replay.status_code, 302)
+        self.assertIn("google_link=failed", replay.headers["location"])
         self.assertEqual(self.user.provider_subject, "google-subject-1")
 
     def test_oauth_state_mismatch_does_not_consume_link_transaction(self):
         _, state = self.launch_and_continue()
         self.google.reject_state = True
         response = self.callback(state)
-        self.assertEqual(response.status_code, 401)
+        self.assertEqual(response.status_code, 302)
+        self.assertIn("google_link=failed", response.headers["location"])
         self.assertIn(routes_auth._google_link_key("state", state), self.redis.values)
+        self.assertIsNone(self.user.provider_subject)
+
+    def test_provider_cancellation_returns_to_settings_without_linking(self):
+        _, state = self.launch_and_continue()
+        response = self.client.get(
+            f"/auth/google/callback?error=access_denied&state={state}"
+        )
+        self.assertEqual(response.status_code, 302)
+        self.assertEqual(
+            response.headers["location"],
+            f"{routes_auth.FRONTEND_URL}/dashboard/settings?google_link=cancelled",
+        )
         self.assertIsNone(self.user.provider_subject)
 
     def test_wrong_user_session_binding_and_revoked_session_are_rejected(self):
@@ -341,7 +356,8 @@ class GoogleLinkFlowTests(unittest.TestCase):
         _, state = self.launch_and_continue()
         self.auth_session.revoked_at = self.now
         response = self.callback(state)
-        self.assertEqual(response.status_code, 401)
+        self.assertEqual(response.status_code, 302)
+        self.assertIn("google_link=failed", response.headers["location"])
         self.assertIsNone(self.user.provider_subject)
 
     def test_revocation_winning_before_locked_callback_prevents_link_commit(self):
@@ -350,7 +366,8 @@ class GoogleLinkFlowTests(unittest.TestCase):
 
         response = self.callback(state)
 
-        self.assertEqual(response.status_code, 401)
+        self.assertEqual(response.status_code, 302)
+        self.assertIn("google_link=failed", response.headers["location"])
         self.assertEqual(self.db.lock_order[:2], [AuthSession, User])
         self.assertFalse(self.db.committed)
         self.assertIsNone(self.user.provider_subject)
@@ -359,7 +376,8 @@ class GoogleLinkFlowTests(unittest.TestCase):
         _, state = self.launch_and_continue()
         self.redis.values.pop(routes_auth._google_link_key("state", state), None)
         response = self.callback(state)
-        self.assertEqual(response.status_code, 410)
+        self.assertEqual(response.status_code, 302)
+        self.assertIn("google_link=failed", response.headers["location"])
         self.assertEqual(self.user.provider_subject, None)
 
     def test_redis_failures_fail_closed(self):
@@ -371,7 +389,8 @@ class GoogleLinkFlowTests(unittest.TestCase):
         _, state = self.launch_and_continue()
         self.redis.fail_eval = True
         response = self.callback(state)
-        self.assertEqual(response.status_code, 503)
+        self.assertEqual(response.status_code, 302)
+        self.assertIn("google_link=failed", response.headers["location"])
         self.assertEqual(self.user.provider_subject, None)
 
     def test_google_identity_already_linked_to_another_user_is_rejected(self):
@@ -388,7 +407,8 @@ class GoogleLinkFlowTests(unittest.TestCase):
         self.db.users.append(other)
         _, state = self.launch_and_continue()
         response = self.callback(state)
-        self.assertEqual(response.status_code, 409)
+        self.assertEqual(response.status_code, 302)
+        self.assertIn("google_link=already_linked", response.headers["location"])
         self.assertIsNone(self.user.provider_subject)
 
     def test_normal_google_login_and_existing_email_conflict_are_unchanged(self):

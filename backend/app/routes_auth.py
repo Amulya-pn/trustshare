@@ -289,18 +289,33 @@ def log_oauth_failure(request: Request, flow: str, exc: Exception):
     )
 
 
-def oauth_success_redirect(user: User, request: Request, db: Session):
+def oauth_success_redirect(
+    user: User,
+    request: Request,
+    db: Session,
+    *,
+    google_linked: bool = False,
+):
     session_id = _create_session(user, request, db)
     access_token = create_access_token(user, session_id)
 
-    callback_url = (
-        f"{FRONTEND_URL}/auth/callback"
-        f"#token={access_token}"
-    )
+    callback_url = f"{FRONTEND_URL}/auth/callback"
+    if google_linked:
+        callback_url += "?google_link=success"
+    callback_url += f"#token={access_token}"
 
     return RedirectResponse(
         url=callback_url,
         status_code=HTTP_302_FOUND,
+    )
+
+
+def google_link_result_redirect(result: str) -> RedirectResponse:
+    """Return link-flow outcomes to the authenticated Settings experience."""
+    return RedirectResponse(
+        f"{FRONTEND_URL}/dashboard/settings?google_link={result}",
+        status_code=HTTP_302_FOUND,
+        headers={"Cache-Control": "no-store"},
     )
 
 
@@ -593,6 +608,9 @@ async def google_callback(
     try:
         token = await client.authorize_access_token(request)
     except OAuthError as exc:
+        if is_link_flow:
+            result = "cancelled" if request.query_params.get("error") == "access_denied" else "failed"
+            return google_link_result_redirect(result)
         record_activity(
             "login_failed",
             provider="google",
@@ -609,18 +627,25 @@ async def google_callback(
     # Authlib must validate the callback state before the server-side link
     # transaction can be consumed. Link states never fall through to login.
     if is_link_flow:
-        link_transaction = _consume_google_link_transaction("state", state)
-        linked_account_user = _validate_google_link_transaction(
-            link_transaction,
-            db,
-            lock_for_link_commit=True,
-        )
+        try:
+            link_transaction = _consume_google_link_transaction("state", state)
+            linked_account_user = _validate_google_link_transaction(
+                link_transaction,
+                db,
+                lock_for_link_commit=True,
+            )
+        except HTTPException:
+            db.rollback()
+            return google_link_result_redirect("failed")
     else:
         linked_account_user = None
 
     profile = token.get("userinfo")
 
     if not profile:
+        if is_link_flow:
+            db.rollback()
+            return google_link_result_redirect("failed")
         raise HTTPException(
             status_code=401,
             detail="Google profile unavailable.",
@@ -632,6 +657,9 @@ async def google_callback(
     verified = profile.get("email_verified") is True
 
     if not provider_subject or not email or not verified:
+        if is_link_flow:
+            db.rollback()
+            return google_link_result_redirect("failed")
         raise HTTPException(
             status_code=401,
             detail="A verified Google email is required.",
@@ -646,16 +674,12 @@ async def google_callback(
         )
 
         if linked_user is not None and linked_user.id != user.id:
-            raise HTTPException(
-                status_code=409,
-                detail="This Google account is already linked to another user.",
-            )
+            db.rollback()
+            return google_link_result_redirect("already_linked")
 
         if user.auth_provider not in ("local", "google"):
-            raise HTTPException(
-                status_code=409,
-                detail="This account uses another sign-in provider.",
-            )
+            db.rollback()
+            return google_link_result_redirect("failed")
 
         user.auth_provider = "google"
         user.provider_subject = provider_subject
@@ -665,12 +689,10 @@ async def google_callback(
             db.refresh(user)
         except IntegrityError as exc:
             db.rollback()
-            raise HTTPException(
-                status_code=409,
-                detail="This Google account could not be linked because it is already assigned to an account.",
-            ) from exc
+            return google_link_result_redirect("already_linked")
 
         record_activity("provider_linked", user.id, username=getattr(user, "full_name", None), provider="google")
+        return oauth_success_redirect(user, request, db, google_linked=True)
 
     else:
         user = (

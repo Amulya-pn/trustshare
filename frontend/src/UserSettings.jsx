@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { cancelAccountDeletionRequest, exportAccountData, getAccountDeletionRequest, getAccountSettings, getApiErrorMessage, getStorageSummary, resetUserPreferences, submitAccountDeletionRequest, updateAccountProfile, updateUserPreferences } from "./api";
+import { useLocation, useNavigate } from "react-router-dom";
+import { cancelAccountDeletionRequest, exportAccountData, getAccountDeletionRequest, getAccountSettings, getApiErrorMessage, getStorageSummary, resetUserPreferences, startGoogleLink, submitAccountDeletionRequest, updateAccountProfile, updateUserPreferences } from "./api";
 
 const DEFAULTS = {
   appearance: { theme: "dark", density: "comfortable", sidebar_collapsed: false },
@@ -34,6 +35,8 @@ function SettingsConfirmDialog({ dialog, busy, error, onCancel, onConfirm }) {
 }
 
 export default function UserSettingsPage() {
+  const location = useLocation();
+  const navigate = useNavigate();
   const [category, setCategory] = useState(CATEGORIES[0]);
   const [profile, setProfile] = useState(null);
   const [name, setName] = useState("");
@@ -42,6 +45,7 @@ export default function UserSettingsPage() {
   const [storage, setStorage] = useState(null);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
+  const [linkingGoogle, setLinkingGoogle] = useState(false);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [deletionRequest, setDeletionRequest] = useState(null);
@@ -63,6 +67,12 @@ export default function UserSettingsPage() {
   }, []);
   useEffect(() => { void Promise.resolve().then(refresh); }, [refresh]);
   useEffect(() => {
+    const result = new URLSearchParams(location.search).get("google_link");
+    if (!result) return;
+
+    navigate(location.pathname, { replace: true, state: { googleLinkResult: result } });
+  }, [location.pathname, location.search, navigate, refresh]);
+  useEffect(() => {
     const root = document.documentElement;
     root.dataset.tsDensity = preferences.appearance.density;
     root.dataset.tsSidebar = preferences.appearance.sidebar_collapsed ? "collapsed" : "expanded";
@@ -82,6 +92,11 @@ export default function UserSettingsPage() {
     try { const updated = await updateAccountProfile(name); setProfile((current) => ({ ...current, full_name: updated.full_name })); setName(updated.full_name); setNotice("Profile updated."); }
     catch (err) { setError(getApiErrorMessage(err) || "Profile could not be updated."); }
     finally { setBusy(false); }
+  }
+  async function connectGoogle() {
+    setError(""); setNotice(""); setLinkingGoogle(true);
+    try { await startGoogleLink(); }
+    catch (err) { setError(getApiErrorMessage(err) || "Google account linking could not be started. Please try again."); setLinkingGoogle(false); }
   }
   async function downloadExport() {
     setBusy(true); setError(""); setNotice("");
@@ -124,14 +139,26 @@ export default function UserSettingsPage() {
   const reset = () => { setConfirmationError(""); setConfirmation({ kind: "reset", title: "Reset preferences?", description: "Your saved appearance, notification, file, and accessibility preferences will return to TrustShare defaults.", confirmLabel: "Reset preferences", destructive: false }); };
 
   const closeConfirmation = useCallback(() => { if (busy) return; setConfirmation(null); setConfirmationError(""); }, [busy]);
+  const googleLinkResult = location.state?.googleLinkResult
+    || new URLSearchParams(location.search).get("google_link");
+  const googleLinkNotice = googleLinkResult === "success"
+    ? "Google was connected to your TrustShare account successfully."
+    : googleLinkResult === "cancelled"
+      ? "Google account linking was cancelled. No account changes were made."
+      : "";
+  const googleLinkError = googleLinkResult === "already_linked"
+    ? "That Google account is already connected to another TrustShare account."
+    : googleLinkResult && !["success", "cancelled"].includes(googleLinkResult)
+      ? "Google account linking could not be completed. Please try again."
+      : "";
 
   const toggle = (label, checked, onChange, disabled = false) => <label className="settings-switch-row" key={label}><span>{label}</span><input type="checkbox" checked={checked} disabled={busy || disabled} onChange={(event) => onChange(event.target.checked)} /><i aria-hidden="true" /></label>;
   return <main className="insights-page settings-center">
     <div className="insights-heading"><div><span className="insights-eyebrow">YOUR WORKSPACE</span><h1>Settings Center</h1><p>Manage your account and workspace preferences.</p></div><button type="button" className="button" onClick={() => { setLoading(true); setError(""); refresh(); }} disabled={loading || busy}>Refresh</button></div>
-    {error && <div className="insight-error" role="alert">{error}</div>}{notice && <p className="settings-success" role="status">{notice}</p>}
+    {(error || googleLinkError) && <div className="insight-error" role="alert">{error || googleLinkError}</div>}{(notice || googleLinkNotice) && <p className="settings-success" role="status">{notice || googleLinkNotice}</p>}
     <div className="settings-layout"><nav className="settings-nav" aria-label="Settings categories">{CATEGORIES.map((item) => <button type="button" key={item} className={category === item ? "is-active" : ""} aria-current={category === item ? "page" : undefined} onClick={() => setCategory(item)}>{item}</button>)}<button type="button" className="settings-reset" disabled={busy || loading} onClick={reset}>Reset preferences</button></nav>
       <section className="settings-content" aria-live="polite">{loading ? <p className="insight-empty" role="status">Loading your settings…</p> : <>
-        {category === "Profile & Account" && <><div className="settings-section-title"><h2>Profile & Account</h2><p>Update basic profile information and review sign-in providers.</p></div><form className="settings-form" onSubmit={saveProfile}><label>Full name<input value={name} minLength="2" maxLength="100" required onChange={(event) => setName(event.target.value)} /></label><label>Email address<input value={profile?.email || ""} readOnly aria-describedby="email-readonly-note" /></label><small id="email-readonly-note" className="settings-hint">Email changes require a verification workflow that is not available in this build.</small><div className="settings-readonly-grid"><p><span>Role</span><strong>{profile?.role || "Unavailable"}</strong></p><p><span>Account created</span><strong>{profile?.created_at ? new Date(profile.created_at).toLocaleDateString() : "Unavailable"}</strong></p><p><span>Account status</span><strong>{profile?.status || "Unavailable"}</strong></p></div><div className="settings-provider-list"><h3>Connected sign-in providers</h3>{providers.length ? providers.map((provider) => <span className="settings-provider" key={provider}>{provider}</span>) : <p>No external provider is connected.</p>}</div><button className="button button-primary" disabled={busy || name.trim() === profile?.full_name}>{busy ? "Saving…" : "Save profile"}</button></form></>}
+        {category === "Profile & Account" && <><div className="settings-section-title"><h2>Profile & Account</h2><p>Update basic profile information and review sign-in providers.</p></div><form className="settings-form" onSubmit={saveProfile}><label>Full name<input value={name} minLength="2" maxLength="100" required onChange={(event) => setName(event.target.value)} /></label><label>Email address<input value={profile?.email || ""} readOnly aria-describedby="email-readonly-note" /></label><small id="email-readonly-note" className="settings-hint">Email changes require a verification workflow that is not available in this build.</small><div className="settings-readonly-grid"><p><span>Role</span><strong>{profile?.role || "Unavailable"}</strong></p><p><span>Account created</span><strong>{profile?.created_at ? new Date(profile.created_at).toLocaleDateString() : "Unavailable"}</strong></p><p><span>Account status</span><strong>{profile?.status || "Unavailable"}</strong></p></div><div className="settings-provider-list"><h3>Connected sign-in providers</h3>{providers.length ? providers.map((provider) => <span className="settings-provider" key={provider}>{provider}</span>) : <p>No external provider is connected.</p>}{providers.some((provider) => String(provider).toLowerCase() === "google") || String(profile?.auth_provider || "").toLowerCase() === "google" ? <p role="status">Google sign-in is connected to this account.</p> : <div className="settings-provider-connect"><p>Connect Google to sign in to this same TrustShare account.</p><button type="button" className="button button-primary" onClick={connectGoogle} disabled={busy || linkingGoogle}>{linkingGoogle ? "Connecting to Google…" : "Connect Google"}</button></div>}</div><button className="button button-primary" disabled={busy || name.trim() === profile?.full_name}>{busy ? "Saving…" : "Save profile"}</button></form></>}
         {category === "Appearance" && <><div className="settings-section-title"><h2>Appearance</h2><p>Adjust density while keeping TrustShare’s supported dark theme.</p></div><div className="settings-control-row"><label htmlFor="density">Interface density</label><select id="density" value={preferences.appearance.density} disabled={busy} onChange={(event) => updateGroup("appearance", { density: event.target.value })}><option value="comfortable">Comfortable</option><option value="compact">Compact</option></select></div><div className="settings-control-row"><span>Theme</span><strong>Dark · Supported</strong></div>{toggle("Use a compact sidebar", preferences.appearance.sidebar_collapsed, (value) => updateGroup("appearance", { sidebar_collapsed: value }))}</>}
         {category === "Notifications" && <><div className="settings-section-title"><h2>In-app notifications</h2><p>Choose optional collaboration notifications. Security-critical alerts remain enabled.</p></div>{toggle("Sharing invitations and access changes", preferences.notifications.in_app.sharing, (value) => updateNotification("sharing", value))}{toggle("Collaboration and file activity", preferences.notifications.in_app.collaboration, (value) => updateNotification("collaboration", value))}{toggle("Share expiration reminders", preferences.notifications.in_app.expirations, (value) => updateNotification("expirations", value))}<p className="settings-hint">Email delivery preferences are not separately configurable. Sharing invitations and recovery emails follow their existing workflows.</p></>}
         {category === "File Preferences" && <><div className="settings-section-title"><h2>File Preferences</h2><p>Set defaults for file lists and deletion confirmation.</p></div><div className="settings-control-row"><label htmlFor="view-pref">Default view</label><select id="view-pref" value={preferences.files.view} disabled={busy} onChange={(event) => updateGroup("files", { view: event.target.value })}><option value="list">List</option><option value="grid">Grid</option></select></div><div className="settings-control-row"><label htmlFor="sort-pref">Default sorting</label><select id="sort-pref" value={preferences.files.sort_by} disabled={busy} onChange={(event) => updateGroup("files", { sort_by: event.target.value })}><option value="created_at">Date created</option><option value="name">Name</option><option value="size">Size</option></select></div><div className="settings-control-row"><label htmlFor="direction-pref">Sort direction</label><select id="direction-pref" value={preferences.files.sort_direction} disabled={busy} onChange={(event) => updateGroup("files", { sort_direction: event.target.value })}><option value="desc">Descending</option><option value="asc">Ascending</option></select></div>{toggle("Confirm before moving files to Trash", preferences.files.confirm_delete, (value) => updateGroup("files", { confirm_delete: value }))}</>}
