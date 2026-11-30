@@ -212,5 +212,7 @@ test("super-admin can load the platform dashboard", async ({ page }) => {
   await expect(page.getByText("Storage consumed", { exact: true })).toBeVisible();
   await expect(page.getByText("Failed sign-ins", { exact: true })).toBeVisible();
 
-  await expect(page.getByText("Good to see you, Playwright Super Admin.", { exact: false })).toBeVisible();
+  const adminIdentity = page.locator(".admin-admin-identity");
+  await expect(adminIdentity.locator("strong")).toHaveText("Playwright Super Admin");
+  await expect(adminIdentity.locator("small")).toHaveText("Super administrator");
 });

@@ -13,12 +13,14 @@ from uuid import uuid4
 
 from fastapi import (
     APIRouter,
+    Body,
     Depends,
     File,
     Form,
     Header,
     HTTPException,
     Query,
+    Request,
     UploadFile,
 )
 from fastapi.responses import FileResponse, Response
@@ -32,6 +34,7 @@ from app.database import mongo_db
 from app.gmail_service import GmailDeliveryUncertain, gmail_status, send_gmail_message
 from app.models import Favorite, FileShare, FileVersion, Folder, FolderShare, StoredFile, User
 from app.platform_settings import get_platform_settings
+from app.rate_limit import enforce_auth_rate_limit
 from app.routes_folders import (
     folder_share_is_active,
     get_active_folder_share,
@@ -41,6 +44,7 @@ from app.routes_folders import (
 )
 from app.schemas import (
     FileDownloadRequest,
+    FileLifecycleRequest,
     FileShareRequest,
     FileShareUpdateRequest,
     StoredFileResponse,
@@ -561,6 +565,62 @@ def check_file_password(
         )
 
 
+def verify_file_lifecycle_password(
+    stored_file: StoredFile,
+    password: str | None,
+    user: User,
+    operation: str,
+    request: Request,
+) -> bool:
+    """Verify a protected file for one lifecycle operation and audit safely."""
+    if not getattr(stored_file, "password_hash", None):
+        return False
+
+    try:
+        enforce_auth_rate_limit("file-password", request)
+        check_file_password(stored_file, password)
+    except HTTPException as exc:
+        if exc.status_code == 403:
+            record_activity(
+                "file_password_validation_failed",
+                user.id,
+                username=getattr(user, "full_name", None),
+                file_id=stored_file.id,
+                target_name=stored_file.original_name,
+                status="failed",
+                severity="warning",
+                details=f"File-password verification failed during {operation}.",
+            )
+        record_activity(
+            "protected_file_operation_failed",
+            user.id,
+            username=getattr(user, "full_name", None),
+            file_id=stored_file.id,
+            target_name=stored_file.original_name,
+            status="blocked" if exc.status_code == 429 else "failed",
+            severity="warning",
+            details=f"Protected file {operation} was not completed.",
+        )
+        raise
+
+    return True
+
+
+def record_protected_file_operation(
+    stored_file: StoredFile, user: User, operation: str, *, success: bool
+) -> None:
+    record_activity(
+        "protected_file_operation_succeeded" if success else "protected_file_operation_failed",
+        user.id,
+        username=getattr(user, "full_name", None),
+        file_id=stored_file.id,
+        target_name=stored_file.original_name,
+        status="success" if success else "failed",
+        severity=None if success else "warning",
+        details=f"Protected file {operation} {'completed' if success else 'was not completed'}.",
+    )
+
+
 def check_parent_folder_password(
     stored_file: StoredFile,
     user: User,
@@ -889,11 +949,23 @@ def download_file_version(file_id: int, version_id: int, data: FileDownloadReque
 
 
 @router.post("/{file_id}/versions/{version_id}/restore")
-def restore_file_version(file_id: int, version_id: int, folder_unlock_token: str | None = Header(default=None, alias="X-Folder-Unlock-Token"), current_user: User = Depends(require_roles("admin", "user")), db: Session = Depends(get_db)):
+def restore_file_version(file_id: int, version_id: int, request: Request, data: FileLifecycleRequest | None = Body(default=None), folder_unlock_token: str | None = Header(default=None, alias="X-Folder-Unlock-Token"), current_user: User = Depends(require_roles("admin", "user")), db: Session = Depends(get_db)):
     item = db.query(StoredFile).filter(StoredFile.id == file_id, StoredFile.owner_id == current_user.id, StoredFile.deleted_at.is_(None)).with_for_update().first()
     if item is None:
         raise HTTPException(status_code=404, detail="File not found.")
-    check_parent_folder_password(item, current_user, db, None, folder_unlock_token)
+    data = data if isinstance(data, FileLifecycleRequest) else FileLifecycleRequest()
+    protected = verify_file_lifecycle_password(
+        item, data.password, current_user, "version restore", request
+    )
+    try:
+        check_parent_folder_password(
+            item, current_user, db, data.folder_password,
+            folder_unlock_token,
+        )
+    except HTTPException:
+        if protected:
+            record_protected_file_operation(item, current_user, "version restore", success=False)
+        raise
     version = db.query(FileVersion).filter(FileVersion.id == version_id, FileVersion.file_id == file_id, FileVersion.owner_id == current_user.id).with_for_update().first()
     if version is None:
         raise HTTPException(status_code=404, detail="File version not found.")
@@ -926,7 +998,11 @@ def restore_file_version(file_id: int, version_id: int, folder_unlock_token: str
     except Exception as exc:
         db.rollback()
         file_logger.exception("Unable to restore version %s for file_id=%s", version_id, file_id)
+        if protected:
+            record_protected_file_operation(item, current_user, "version restore", success=False)
         raise HTTPException(status_code=500, detail="Unable to restore this version.") from exc
+    if protected:
+        record_protected_file_operation(item, current_user, "version restore", success=True)
     return {"id": file_id, "version_number": item.version_number, "restored": True}
 
 
@@ -1637,6 +1713,8 @@ def dashboard_activity(
     db: Session = Depends(get_db),
     limit: int = Query(default=20, ge=1, le=100),
     offset: int = Query(default=0, ge=0),
+    category: str = Query(default="all"),
+    status: str | None = Query(default=None),
 ):
     labels = {
         "registration_success": ("Account registered", "Success"),
@@ -1653,12 +1731,59 @@ def dashboard_activity(
         "folder_rename_success": ("Folder renamed", "Success"),
         "folder_access_granted": ("Folder access granted", "Success"), "folder_access_changed": ("Folder permission changed", "Success"), "folder_access_revoked": ("Folder access revoked", "Success"),
         "favorite_added": ("Added to Favorites", "Success"), "favorite_removed": ("Removed from Favorites", "Success"),
+        "file_trashed": ("File moved to Trash", "Success"),
+        "file_restored": ("File restored", "Success"),
+        "file_trash_failed": ("Move to Trash failed", "Failed"),
+        "file_restore_failed": ("File restore failed", "Failed"),
+        "file_permanently_deleted": ("File permanently deleted", "Success"),
+        "file_permanent_delete_failed": ("Permanent deletion failed", "Failed"),
+        "trash_emptied": ("Trash emptied", "Success"),
+        "trash_partially_emptied": ("Trash partially emptied", "Partial"),
+        "trash_empty_failed": ("Empty Trash failed", "Failed"),
+        "protected_file_operation_succeeded": ("Protected file operation completed", "Success"),
+        "protected_file_operation_failed": ("Protected file operation failed", "Failed"),
+        "file_password_validation_failed": ("File password verification failed", "Failed"),
+        "account_settings_changed": ("Account settings updated", "Success"),
+        "account_deletion_requested": ("Account deletion requested", "Pending review"),
+        "account_deletion_request_cancelled": ("Account deletion request cancelled", "Success"),
+        "session_revoked": ("Session revoked", "Success"),
+        "sessions_revoked": ("Sessions revoked", "Success"),
     }
-    rows = list(mongo_db["activity_logs"].find({
-        "user_id": current_user.id,
-        "event_type": {"$in": list(labels)},
-    }).sort("created_at", -1).skip(offset).limit(limit))
+    categories = {
+        "files": {
+            "file_upload_success", "file_download_success", "file_delete_success", "file_move_success",
+            "file_trashed", "file_restored", "file_trash_failed", "file_restore_failed",
+            "file_permanently_deleted", "file_permanent_delete_failed", "trash_emptied",
+            "trash_partially_emptied", "trash_empty_failed", "protected_file_operation_succeeded",
+            "protected_file_operation_failed", "file_password_validation_failed",
+        },
+        "security": {
+            "login_success", "login_failed", "login_blocked", "unauthorized_access",
+            "protected_file_operation_succeeded", "protected_file_operation_failed",
+            "file_password_validation_failed", "session_revoked", "sessions_revoked",
+        },
+        "sharing": {
+            "share_email_sending", "share_email_sent", "share_email_failed", "file_share_revoked",
+            "file_share_created", "folder_access_granted", "folder_access_changed", "folder_access_revoked",
+        },
+        "account": {
+            "registration_success", "password_changed", "password_change_failed", "account_settings_changed",
+            "account_deletion_requested", "account_deletion_request_cancelled", "provider_linked",
+            "session_revoked", "sessions_revoked",
+        },
+    }
+    if category != "all" and category not in categories:
+        raise HTTPException(status_code=422, detail="Unsupported activity category.")
+    if status is not None and status not in {"success", "failed", "partial", "blocked", "denied", "pending"}:
+        raise HTTPException(status_code=422, detail="Unsupported activity status.")
+    query = {"user_id": current_user.id}
+    allowed_types = categories.get(category, set(labels))
+    query["event_type"] = {"$in": [event for event in labels if event in allowed_types]}
+    if status is not None:
+        query["status"] = status
+    rows = list(mongo_db["activity_logs"].find(query).sort("created_at", -1).skip(offset).limit(limit))
     result = []
+    status_labels = {"success": "Success", "failed": "Failed", "partial": "Partial", "blocked": "Blocked", "denied": "Denied", "pending": "Pending"}
     for row in rows:
         label = labels.get(row.get("event_type"))
         if not label:
@@ -1677,7 +1802,7 @@ def dashboard_activity(
             target = db.query(Folder).filter(Folder.id == row["folder_id"]).first()
             if target is not None and (target.owner_id == current_user.id or (get_active_folder_share(target.id, current_user, db) is not None and get_active_folder_share(target.id, current_user, db).owner_id == target.owner_id)):
                 target_name = target_name or target.name
-        result.append({"id": str(row.get("_id")), "action": label[0], "result": label[1], "created_at": row.get("created_at"), "target_name": target_name, "target_email": row.get("target_email"), "details": row.get("details"), "severity": row.get("severity")})
+        result.append({"id": str(row.get("_id", row.get("activity_id", ""))), "action": label[0], "result": status_labels.get(row.get("status"), label[1]), "created_at": row.get("created_at"), "target_name": target_name, "target_email": row.get("target_email"), "severity": row.get("severity")})
     return result
 
 
@@ -2073,11 +2198,11 @@ def update_file_share(
 
 
 
-@router.delete("/{file_id}", status_code=204)
+@router.delete("/{file_id:int}", status_code=204)
 def delete_file(
     file_id: int,
-    password: str | None = Query(default=None),
-    folder_password: str | None = Query(default=None),
+    request: Request,
+    data: FileLifecycleRequest | None = Body(default=None),
     folder_unlock_token: str | None = Header(
         default=None,
         alias="X-Folder-Unlock-Token",
@@ -2089,13 +2214,20 @@ def delete_file(
     # someone else's file into their own Trash.
     item = get_owned_file(file_id, current_user, db)
 
-    if not isinstance(folder_password, str):
-        folder_password = None
-
-    check_parent_folder_password(
-        item, current_user, db, folder_password, folder_unlock_token
+    data = data if isinstance(data, FileLifecycleRequest) else FileLifecycleRequest()
+    protected = verify_file_lifecycle_password(
+        item, data.password, current_user, "move to Trash", request
     )
-    check_file_password(item, password)
+
+    try:
+        check_parent_folder_password(
+            item, current_user, db, data.folder_password, folder_unlock_token
+        )
+    except HTTPException:
+        if protected:
+            record_protected_file_operation(item, current_user, "move to Trash", success=False)
+        record_activity("file_trash_failed", current_user.id, username=getattr(current_user, "full_name", None), file_id=item.id, target_name=item.original_name, status="failed", severity="warning", details="Moving the file to Trash was blocked by folder authorization.")
+        raise
 
     folder = None
     if item.folder_id is not None:
@@ -2113,7 +2245,12 @@ def delete_file(
         db.commit()
     except Exception as exc:
         db.rollback()
+        if protected:
+            record_protected_file_operation(item, current_user, "move to Trash", success=False)
+        record_activity("file_trash_failed", current_user.id, username=getattr(current_user, "full_name", None), file_id=item.id, target_name=item.original_name, status="failed", details="The file could not be moved to Trash.")
         raise HTTPException(status_code=500, detail="Unable to move the file to Trash.") from exc
+    if protected:
+        record_protected_file_operation(item, current_user, "move to Trash", success=True)
     record_activity(
         "file_trashed",
         current_user.id, username=getattr(current_user, "full_name", None),
@@ -2146,7 +2283,14 @@ def _trash_metadata(item: StoredFile, folder_password_protected: bool = False) -
         "size_bytes": item.size_bytes,
         "folder_id": item.folder_id,
         "folder_name": item.deleted_folder_name,
+        "is_password_protected": bool(getattr(item, "password_hash", None)),
         "folder_password_protected": folder_password_protected,
+        "protection_reason": (
+            "file_and_folder" if getattr(item, "password_hash", None) and folder_password_protected
+            else "file" if getattr(item, "password_hash", None)
+            else "folder" if folder_password_protected
+            else None
+        ),
         "deleted_at": item.deleted_at,
         "created_at": item.created_at,
     }
@@ -2166,8 +2310,19 @@ def list_trash(current_user: User = Depends(require_roles("admin", "user")), db:
 
 
 @router.post("/trash/{file_id}/restore")
-def restore_trashed_file(file_id: int, folder_unlock_token: str | None = Header(default=None, alias="X-Folder-Unlock-Token"), folder_password: str | None = Query(default=None), current_user: User = Depends(require_roles("admin", "user")), db: Session = Depends(get_db)):
+def restore_trashed_file(
+    file_id: int,
+    request: Request,
+    data: FileLifecycleRequest | None = Body(default=None),
+    folder_unlock_token: str | None = Header(default=None, alias="X-Folder-Unlock-Token"),
+    current_user: User = Depends(require_roles("admin", "user")),
+    db: Session = Depends(get_db),
+):
     item = _owned_trashed_file(file_id, current_user, db, lock=True)
+    data = data if isinstance(data, FileLifecycleRequest) else FileLifecycleRequest()
+    protected = verify_file_lifecycle_password(
+        item, data.password, current_user, "restore", request
+    )
     folder_id = item.folder_id
     if folder_id is not None:
         folder = db.query(Folder).filter(
@@ -2175,17 +2330,50 @@ def restore_trashed_file(file_id: int, folder_unlock_token: str | None = Header(
         ).first()
         if folder is None:
             # Original folder was removed or is no longer accessible; restore to root.
-            item.folder_id = None
+            folder_id = None
         else:
-            require_folder_unlock(folder, current_user, folder_password, folder_unlock_token)
+            try:
+                require_folder_unlock(
+                    folder, current_user, data.folder_password, folder_unlock_token
+                )
+            except HTTPException:
+                if protected:
+                    record_protected_file_operation(item, current_user, "restore", success=False)
+                record_activity("file_restore_failed", current_user.id, username=getattr(current_user, "full_name", None), file_id=item.id, target_name=item.original_name, status="failed", severity="warning", details="Restore was blocked by folder authorization.")
+                raise
+
+    duplicate_query = db.query(StoredFile).filter(
+        StoredFile.owner_id == current_user.id,
+        StoredFile.folder_id == folder_id,
+        StoredFile.original_name == item.original_name,
+        StoredFile.deleted_at.is_(None),
+        StoredFile.id != item.id,
+    )
+    if duplicate_query.first() is not None:
+        if protected:
+            record_protected_file_operation(item, current_user, "restore", success=False)
+        record_activity("file_restore_failed", current_user.id, username=getattr(current_user, "full_name", None), file_id=item.id, target_name=item.original_name, status="failed", details="Restore was blocked by a filename conflict.")
+        raise HTTPException(status_code=409, detail="A file with this name already exists in the original location.")
+
+    item.folder_id = folder_id
     item.deleted_at = None
     item.deleted_folder_name = None
     try:
         db.commit()
     except IntegrityError:
         db.rollback()
+        if protected:
+            record_protected_file_operation(item, current_user, "restore", success=False)
         raise HTTPException(status_code=409, detail="The file could not be restored because its location conflicts. Try again.")
+    except Exception as exc:
+        db.rollback()
+        if protected:
+            record_protected_file_operation(item, current_user, "restore", success=False)
+        record_activity("file_restore_failed", current_user.id, username=getattr(current_user, "full_name", None), file_id=item.id, target_name=item.original_name, status="failed", details="File restore could not be committed.")
+        raise HTTPException(status_code=503, detail="The file could not be restored. It remains in Trash.") from exc
     record_activity("file_restored", current_user.id, username=getattr(current_user, "full_name", None), file_id=item.id, target_name=item.original_name)
+    if protected:
+        record_protected_file_operation(item, current_user, "restore", success=True)
     return {"id": item.id, "folder_id": item.folder_id, "restored": True}
 
 
@@ -2253,10 +2441,54 @@ def _permanently_delete_trashed(item: StoredFile, db: Session) -> None:
 
 
 @router.delete("/trash/{file_id}", status_code=204)
-def permanently_delete_trashed_file(file_id: int, current_user: User = Depends(require_roles("admin", "user")), db: Session = Depends(get_db)):
+def permanently_delete_trashed_file(
+    file_id: int,
+    request: Request,
+    data: FileLifecycleRequest | None = Body(default=None),
+    folder_unlock_token: str | None = Header(default=None, alias="X-Folder-Unlock-Token"),
+    current_user: User = Depends(require_roles("admin", "user")),
+    db: Session = Depends(get_db),
+):
     item = _owned_trashed_file(file_id, current_user, db, lock=True)
-    _permanently_delete_trashed(item, db)
+    data = data if isinstance(data, FileLifecycleRequest) else FileLifecycleRequest()
+    protected = verify_file_lifecycle_password(
+        item, data.password, current_user, "permanent deletion", request
+    )
+    if item.folder_id is not None:
+        parent_folder = db.query(Folder).filter(
+            Folder.id == item.folder_id, Folder.owner_id == current_user.id
+        ).first()
+        if parent_folder is not None:
+            try:
+                require_folder_unlock(
+                    parent_folder, current_user, data.folder_password, folder_unlock_token
+                )
+            except HTTPException:
+                record_activity(
+                    "file_permanent_delete_failed", current_user.id,
+                    username=getattr(current_user, "full_name", None),
+                    file_id=item.id, target_name=item.original_name, status="failed",
+                    severity="warning",
+                    details="Permanent deletion was blocked by folder authorization.",
+                )
+                raise
+    audit_file = SimpleNamespace(id=item.id, original_name=item.original_name)
+    try:
+        _permanently_delete_trashed(item, db)
+    except HTTPException:
+        if protected:
+            record_protected_file_operation(audit_file, current_user, "permanent deletion", success=False)
+        record_activity("file_permanent_delete_failed", current_user.id, username=getattr(current_user, "full_name", None), file_id=file_id, target_name=item.original_name, status="failed", severity="warning", details="Encrypted storage cleanup failed; the Trash entry was retained when recovery succeeded.")
+        raise
+    except Exception as exc:
+        db.rollback()
+        if protected:
+            record_protected_file_operation(audit_file, current_user, "permanent deletion", success=False)
+        record_activity("file_permanent_delete_failed", current_user.id, username=getattr(current_user, "full_name", None), file_id=file_id, target_name=item.original_name, status="failed", severity="warning", details="Permanent deletion failed; the Trash entry was retained.")
+        raise HTTPException(status_code=503, detail="The trashed file could not be permanently deleted.") from exc
     record_activity("file_permanently_deleted", current_user.id, username=getattr(current_user, "full_name", None), file_id=file_id)
+    if protected:
+        record_protected_file_operation(audit_file, current_user, "permanent deletion", success=True)
 
 
 @router.delete("/trash")
@@ -2267,6 +2499,7 @@ def empty_trash(current_user: User = Depends(require_roles("admin", "user")), db
     ).all()]
     deleted_count = 0
     failed_count = 0
+    protected_retained = []
     for file_id in file_ids:
         try:
             item = _owned_trashed_file(file_id, current_user, db, lock=True)
@@ -2274,6 +2507,23 @@ def empty_trash(current_user: User = Depends(require_roles("admin", "user")), db
             if exc.status_code == 404:
                 continue  # Concurrent restore or permanent deletion won the lock.
             raise
+        parent_folder = db.query(Folder).filter(
+            Folder.id == item.folder_id, Folder.owner_id == current_user.id
+        ).first() if item.folder_id is not None else None
+        file_protected = bool(getattr(item, "password_hash", None))
+        folder_protected = bool(parent_folder and getattr(parent_folder, "password_hash", None))
+        if file_protected or folder_protected:
+            reasons = []
+            if file_protected:
+                reasons.append("file_password")
+            if folder_protected:
+                reasons.append("folder_password")
+            protected_retained.append({
+                "id": item.id,
+                "original_name": item.original_name,
+                "protection_reason": "+".join(reasons),
+            })
+            continue
         try:
             _permanently_delete_trashed(item, db)
             deleted_count += 1
@@ -2283,8 +2533,28 @@ def empty_trash(current_user: User = Depends(require_roles("admin", "user")), db
             db.rollback()
             file_logger.exception("Unexpected failure while emptying Trash for user_id=%s file_id=%s", current_user.id, file_id)
             failed_count += 1
-    record_activity("trash_emptied", current_user.id, username=getattr(current_user, "full_name", None), details=f"Trash empty completed: {deleted_count} deleted, {failed_count} failed.", status="failed" if failed_count else "success")
-    return {"deleted_count": deleted_count, "failed_count": failed_count}
+    protected_count = len(protected_retained)
+    partial = bool(protected_count or failed_count)
+    event_type = "trash_partially_emptied" if partial else "trash_emptied"
+    status = "partial" if partial else "success"
+    if failed_count and not deleted_count and not protected_count:
+        event_type = "trash_empty_failed"
+        status = "failed"
+    record_activity(
+        event_type,
+        current_user.id,
+        username=getattr(current_user, "full_name", None),
+        details=f"Trash empty outcome: {deleted_count} deleted, {protected_count} protected retained, {failed_count} failed.",
+        status=status,
+        severity="warning" if partial else None,
+    )
+    return {
+        "deleted_count": deleted_count,
+        "failed_count": failed_count,
+        "protected_retained_count": protected_count,
+        "protected_retained": protected_retained,
+        "status": status,
+    }
 
 @router.patch("/{file_id}/move")
 def move_file(

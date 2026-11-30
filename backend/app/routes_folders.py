@@ -9,19 +9,20 @@ import secrets
 import os
 from datetime import datetime, timezone
 
-from fastapi import APIRouter, Depends, Header, HTTPException
+from fastapi import APIRouter, Body, Depends, Header, HTTPException
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.auth import get_db, require_roles
 from app.activity import create_notification, record_activity
-from app.models import Folder, FolderShare, StoredFile, User
+from app.models import FileVersion, Folder, FolderShare, StoredFile, User
 from app.database import redis_client
 from app.models import FileShare
 from app.services import storage_service
 from app.gmail_service import GmailDeliveryUncertain, gmail_status, send_gmail_message
 from app.schemas import (
     FolderCreateRequest,
+    FolderDeletionRequest,
     FolderResponse,
     FolderShareRequest,
     FolderShareUpdateRequest,
@@ -643,7 +644,7 @@ def rename_folder(
 def delete_folder(
     folder_id: int,
     action: str = "keep_files",
-    password: str | None = None,
+    data: FolderDeletionRequest | None = Body(default=None),
     unlock_token: str | None = Header(
         default=None,
         alias="X-Folder-Unlock-Token",
@@ -658,7 +659,9 @@ def delete_folder(
         )
 
     folder = get_owned_folder(folder_id, current_user, db)
-    require_folder_unlock(folder, current_user, password, unlock_token)
+    data = data if isinstance(data, FolderDeletionRequest) else None
+    supplied_folder_password = data.folder_password if data else None
+    require_folder_unlock(folder, current_user, supplied_folder_password, unlock_token)
 
     files = (
         db.query(StoredFile)
@@ -693,14 +696,39 @@ def delete_folder(
         )
         return None
 
+    # This endpoint does not accept per-file credentials. Fail before reading
+    # or removing any storage object if a child file has its own password.
+    # The owner can permanently delete those files individually instead.
+    protected_files = [
+        stored_file for stored_file in files
+        if getattr(stored_file, "password_hash", None)
+    ]
+    if protected_files:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"This folder contains {len(protected_files)} password-protected "
+                "file(s). Delete those files individually after verifying each file password."
+            ),
+        )
+
     # Collect object backups before deleting anything.
     object_backups = []
+    version_records = []
     upload_dir = (
         Path(__file__).resolve().parents[1] / "uploads"
     ).resolve()
 
     try:
         for stored_file in files:
+            version_records.extend(
+                db.query(FileVersion).filter(
+                    FileVersion.file_id == stored_file.id,
+                    FileVersion.owner_id == current_user.id,
+                ).all()
+            )
+        objects_to_remove = [*files, *version_records]
+        for stored_file in objects_to_remove:
             backend = (
                 getattr(stored_file, "storage_backend", "local")
                 or "local"
@@ -741,6 +769,8 @@ def delete_folder(
                 backup["local_path"],
             )
 
+        for version in version_records:
+            db.delete(version)
         for stored_file in files:
             db.delete(stored_file)
 

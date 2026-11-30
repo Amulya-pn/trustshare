@@ -37,7 +37,7 @@ from app.routes_files import (
 )
 from app.gmail_service import GmailDeliveryUncertain
 from app.routes_folders import hash_folder_password
-from app.schemas import FileDownloadRequest, FileShareRequest, FolderUnlockRequest
+from app.schemas import FileDownloadRequest, FileLifecycleRequest, FileShareRequest, FolderUnlockRequest
 
 
 class FakeQuery:
@@ -71,6 +71,9 @@ class FakeQuery:
                     return False
             elif operator is not None and getattr(operator, "__name__", "") == "is_":
                 if actual is not expected:
+                    return False
+            elif operator is not None and getattr(operator, "__name__", "") == "ne":
+                if actual == expected:
                     return False
             elif actual != expected:
                 return False
@@ -467,6 +470,7 @@ class FileOwnershipTests(unittest.TestCase):
         with self.assertRaises(HTTPException) as context:
             delete_file(
                 file_id=record.id,
+                request=None,
                 current_user=self.user_b,
                 db=db,
             )
@@ -581,12 +585,37 @@ class StorageAccountingTests(unittest.TestCase):
         record.password_hash = None
         db = FakeDb([record])
         with patch.object(routes_files, "record_activity") as activity_mock:
-            delete_file(file_id=record.id, password=None, folder_password=None, current_user=self.user_a, db=db)
+            delete_file(file_id=record.id, request=None, data=FileLifecycleRequest(), current_user=self.user_a, db=db)
         self.assertTrue((self.upload_dir / record.stored_name).exists())
         self.assertEqual(db.records, [record])
         self.assertIsNotNone(record.deleted_at)
         self.assertEqual(get_used_storage(self.user_a.id, db), 12)
         self.assertEqual(activity_mock.call_args.args[0], "file_trashed")
+
+    def test_password_protected_file_requires_password_to_move_to_trash(self):
+        record = self.file_record()
+        record.password_hash = hash_folder_password("correct file password")
+        db = FakeDb([record])
+        with patch.object(routes_files, "enforce_auth_rate_limit"), patch.object(routes_files, "record_activity") as activity_mock:
+            with self.assertRaises(HTTPException) as context:
+                delete_file(file_id=record.id, request=None, data=FileLifecycleRequest(password="wrong password"), current_user=self.user_a, db=db)
+        self.assertEqual(context.exception.status_code, 403)
+        self.assertIsNone(record.deleted_at)
+        self.assertTrue((self.upload_dir / record.stored_name).exists())
+        event_types = [call.args[0] for call in activity_mock.call_args_list]
+        self.assertIn("file_password_validation_failed", event_types)
+        self.assertIn("protected_file_operation_failed", event_types)
+        self.assertNotIn("wrong password", repr(activity_mock.call_args_list))
+
+    def test_password_protected_file_password_authorizes_only_trash_operation(self):
+        record = self.file_record()
+        record.password_hash = hash_folder_password("correct file password")
+        db = FakeDb([record])
+        with patch.object(routes_files, "enforce_auth_rate_limit"), patch.object(routes_files, "record_activity") as activity_mock:
+            delete_file(file_id=record.id, request=None, data=FileLifecycleRequest(password="correct file password"), current_user=self.user_a, db=db)
+        self.assertIsNotNone(record.deleted_at)
+        self.assertTrue((self.upload_dir / record.stored_name).exists())
+        self.assertIn("protected_file_operation_succeeded", [call.args[0] for call in activity_mock.call_args_list])
 
     def test_azure_delete_moves_file_to_trash_without_deleting_blob(self):
         record = self.file_record()
@@ -600,8 +629,8 @@ class StorageAccountingTests(unittest.TestCase):
         ) as activity_mock:
             delete_file(
                 file_id=record.id,
-                password=None,
-                folder_password=None,
+                request=None,
+                data=FileLifecycleRequest(),
                 current_user=self.user_a,
                 db=db,
             )
@@ -630,8 +659,8 @@ class StorageAccountingTests(unittest.TestCase):
             with self.assertRaises(HTTPException) as context:
                 delete_file(
                     file_id=record.id,
-                    password=None,
-                    folder_password=None,
+                    request=None,
+                    data=FileLifecycleRequest(),
                     current_user=self.user_a,
                     db=db,
                 )
@@ -640,7 +669,7 @@ class StorageAccountingTests(unittest.TestCase):
         delete_mock.assert_not_called()
         self.assertFalse(db.committed)
         self.assertEqual(db.records, [record])
-        activity_mock.assert_not_called()
+        self.assertEqual(activity_mock.call_args.args[0], "file_trash_failed")
 
     def test_trash_list_is_owner_scoped_and_restore_keeps_storage(self):
         own = self.file_record()
@@ -652,9 +681,43 @@ class StorageAccountingTests(unittest.TestCase):
         db = FakeDb([own, other])
         self.assertEqual([row["id"] for row in routes_files.list_trash(current_user=self.user_a, db=db)], [own.id])
         with patch.object(routes_files, "record_activity"):
-            routes_files.restore_trashed_file(file_id=own.id, current_user=self.user_a, db=db)
+            routes_files.restore_trashed_file(file_id=own.id, request=None, current_user=self.user_a, db=db)
         self.assertIsNone(own.deleted_at)
         self.assertTrue((self.upload_dir / own.stored_name).exists())
+
+    def test_password_protected_restore_rejects_wrong_password_without_state_change(self):
+        record = self.file_record()
+        record.password_hash = hash_folder_password("correct file password")
+        record.deleted_at = datetime.now(timezone.utc).replace(tzinfo=None)
+        original_deleted_at = record.deleted_at
+        with patch.object(routes_files, "enforce_auth_rate_limit"), patch.object(routes_files, "record_activity") as activity_mock:
+            with self.assertRaises(HTTPException) as context:
+                routes_files.restore_trashed_file(file_id=record.id, request=None, data=FileLifecycleRequest(password="wrong password"), current_user=self.user_a, db=FakeDb([record]))
+        self.assertEqual(context.exception.status_code, 403)
+        self.assertEqual(record.deleted_at, original_deleted_at)
+        self.assertIn("file_password_validation_failed", [call.args[0] for call in activity_mock.call_args_list])
+
+    def test_password_protected_restore_succeeds_with_correct_password(self):
+        record = self.file_record()
+        record.password_hash = hash_folder_password("correct file password")
+        record.deleted_at = datetime.now(timezone.utc).replace(tzinfo=None)
+        with patch.object(routes_files, "enforce_auth_rate_limit"), patch.object(routes_files, "record_activity") as activity_mock:
+            result = routes_files.restore_trashed_file(file_id=record.id, request=None, data=FileLifecycleRequest(password="correct file password"), current_user=self.user_a, db=FakeDb([record]))
+        self.assertIsNone(record.deleted_at)
+        self.assertTrue(result["restored"])
+        self.assertIn("protected_file_operation_succeeded", [call.args[0] for call in activity_mock.call_args_list])
+
+    def test_restore_returns_conflict_for_existing_name_without_changing_trash(self):
+        trashed = self.file_record()
+        trashed.deleted_at = datetime.now(timezone.utc).replace(tzinfo=None)
+        duplicate = SimpleNamespace(**vars(trashed))
+        duplicate.id = 10
+        duplicate.stored_name = "duplicate.upload"
+        duplicate.deleted_at = None
+        with self.assertRaises(HTTPException) as context:
+            routes_files.restore_trashed_file(file_id=trashed.id, request=None, current_user=self.user_a, db=FakeDb([trashed, duplicate]))
+        self.assertEqual(context.exception.status_code, 409)
+        self.assertIsNotNone(trashed.deleted_at)
 
     def test_user_cannot_restore_or_permanently_delete_another_users_trash(self):
         record = self.file_record()
@@ -662,7 +725,7 @@ class StorageAccountingTests(unittest.TestCase):
         db = FakeDb([record])
         for operation in (routes_files.restore_trashed_file, routes_files.permanently_delete_trashed_file):
             with self.assertRaises(HTTPException) as context:
-                operation(file_id=record.id, current_user=SimpleNamespace(id=202), db=db)
+                operation(file_id=record.id, request=None, current_user=SimpleNamespace(id=202), db=db)
             self.assertEqual(context.exception.status_code, 404)
         self.assertTrue((self.upload_dir / record.stored_name).exists())
         self.assertEqual(db.records, [record])
@@ -672,9 +735,33 @@ class StorageAccountingTests(unittest.TestCase):
         record.deleted_at = datetime.now(timezone.utc).replace(tzinfo=None)
         db = FakeDb([record])
         with patch.object(routes_files, "record_activity"):
-            routes_files.permanently_delete_trashed_file(file_id=record.id, current_user=self.user_a, db=db)
+            routes_files.permanently_delete_trashed_file(file_id=record.id, request=None, current_user=self.user_a, db=db)
         self.assertFalse((self.upload_dir / record.stored_name).exists())
         self.assertEqual(db.records, [])
+
+    def test_password_protected_permanent_delete_requires_correct_password(self):
+        record = self.file_record()
+        record.password_hash = hash_folder_password("correct file password")
+        record.deleted_at = datetime.now(timezone.utc).replace(tzinfo=None)
+        db = FakeDb([record])
+        with patch.object(routes_files, "enforce_auth_rate_limit"), patch.object(routes_files, "record_activity") as activity_mock:
+            with self.assertRaises(HTTPException) as context:
+                routes_files.permanently_delete_trashed_file(file_id=record.id, request=None, data=FileLifecycleRequest(password="wrong password"), current_user=self.user_a, db=db)
+        self.assertEqual(context.exception.status_code, 403)
+        self.assertEqual(db.records, [record])
+        self.assertTrue((self.upload_dir / record.stored_name).exists())
+        self.assertNotIn("wrong password", repr(activity_mock.call_args_list))
+
+    def test_password_protected_permanent_delete_succeeds_with_correct_password(self):
+        record = self.file_record()
+        record.password_hash = hash_folder_password("correct file password")
+        record.deleted_at = datetime.now(timezone.utc).replace(tzinfo=None)
+        db = FakeDb([record])
+        with patch.object(routes_files, "enforce_auth_rate_limit"), patch.object(routes_files, "record_activity") as activity_mock:
+            routes_files.permanently_delete_trashed_file(file_id=record.id, request=None, data=FileLifecycleRequest(password="correct file password"), current_user=self.user_a, db=db)
+        self.assertEqual(db.records, [])
+        self.assertFalse((self.upload_dir / record.stored_name).exists())
+        self.assertIn("protected_file_operation_succeeded", [call.args[0] for call in activity_mock.call_args_list])
 
     def test_storage_failure_retains_trashed_database_record(self):
         record = self.file_record()
@@ -687,7 +774,7 @@ class StorageAccountingTests(unittest.TestCase):
             side_effect=HTTPException(status_code=503),
         ), patch.object(routes_files.storage_service, "put_object") as restore_mock:
             with self.assertRaises(HTTPException) as context:
-                routes_files.permanently_delete_trashed_file(file_id=record.id, current_user=self.user_a, db=db)
+                routes_files.permanently_delete_trashed_file(file_id=record.id, request=None, current_user=self.user_a, db=db)
         self.assertEqual(context.exception.status_code, 503)
         restore_mock.assert_called_once_with(record.stored_name, b"private file", "azure")
         self.assertEqual(db.records, [record])
@@ -714,7 +801,37 @@ class StorageAccountingTests(unittest.TestCase):
         self.assertEqual(db.records, [active])
         self.assertFalse((self.upload_dir / trashed.stored_name).exists())
         self.assertTrue((self.upload_dir / active.stored_name).exists())
-        self.assertEqual(result, {"deleted_count": 1, "failed_count": 0})
+        self.assertEqual(result, {"deleted_count": 1, "failed_count": 0, "protected_retained_count": 0, "protected_retained": [], "status": "success"})
+
+    def test_empty_trash_deletes_unprotected_and_retains_protected_files(self):
+        files = []
+        for index in range(5):
+            record = self.file_record()
+            record.id = index + 1
+            record.stored_name = f"mixed-{index}.upload"
+            (self.upload_dir / record.stored_name).write_bytes(b"encrypted bytes")
+            record.deleted_at = datetime.now(timezone.utc).replace(tzinfo=None)
+            if index >= 3:
+                record.password_hash = hash_folder_password("protected file password")
+            else:
+                record.password_hash = None
+            files.append(record)
+        deleted_files = list(files[:3])
+        retained_files = list(files[3:])
+        db = FakeDb(files)
+        with patch.object(routes_files, "record_activity") as activity_mock:
+            result = routes_files.empty_trash(current_user=self.user_a, db=db)
+        self.assertEqual(result["deleted_count"], 3)
+        self.assertEqual(result["protected_retained_count"], 2)
+        self.assertEqual(result["failed_count"], 0)
+        self.assertEqual(result["status"], "partial")
+        self.assertEqual([row["id"] for row in result["protected_retained"]], [4, 5])
+        self.assertEqual([row.id for row in db.records], [4, 5])
+        for record in deleted_files: self.assertFalse((self.upload_dir / record.stored_name).exists())
+        for record in retained_files: self.assertTrue((self.upload_dir / record.stored_name).exists())
+        self.assertEqual(activity_mock.call_args.args[0], "trash_partially_emptied")
+        self.assertEqual(activity_mock.call_args.kwargs["status"], "partial")
+        self.assertNotIn("protected file password", repr(activity_mock.call_args_list))
 
     def test_empty_trash_reports_partial_storage_failure(self):
         trashed = self.file_record()
@@ -725,7 +842,7 @@ class StorageAccountingTests(unittest.TestCase):
             routes_files, "_permanently_delete_trashed", side_effect=failure
         ):
             result = routes_files.empty_trash(current_user=self.user_a, db=db)
-        self.assertEqual(result, {"deleted_count": 0, "failed_count": 1})
+        self.assertEqual(result, {"deleted_count": 0, "failed_count": 1, "protected_retained_count": 0, "protected_retained": [], "status": "failed"})
         self.assertEqual(db.records, [trashed])
         self.assertTrue((self.upload_dir / trashed.stored_name).exists())
 
@@ -1026,8 +1143,8 @@ class FileSharingTests(unittest.TestCase):
         with patch.object(routes_files, "record_activity"):
             routes_files.delete_file(
                 file_id=7,
-                password=None,
-                folder_password=None,
+                request=None,
+                data=FileLifecycleRequest(),
                 current_user=self.owner,
                 db=self.db,
             )
@@ -1460,7 +1577,7 @@ class FileSharingTests(unittest.TestCase):
         self.assertEqual(guessed.exception.status_code, 404)
 
         with self.assertRaises(HTTPException):
-            delete_file(file_id=self.file.id, current_user=self.recipient, db=self.db)
+            delete_file(file_id=self.file.id, request=None, current_user=self.recipient, db=self.db)
         permission.revoked = True
         with self.assertRaises(HTTPException) as denied:
             download_file(file_id=self.file.id, current_user=self.recipient, db=self.db)

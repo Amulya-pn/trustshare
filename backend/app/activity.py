@@ -24,6 +24,13 @@ INFERRED_ACTIVITY_STATUSES = {
     "unauthorized_access": "failed",
     "expired_link_access": "failed",
     "revoked_link_access": "failed",
+    "file_password_validation_failed": "failed",
+    "protected_file_operation_failed": "failed",
+    "file_trash_failed": "failed",
+    "file_restore_failed": "failed",
+    "file_permanent_delete_failed": "failed",
+    "trash_empty_failed": "failed",
+    "trash_partially_emptied": "partial",
 }
 
 

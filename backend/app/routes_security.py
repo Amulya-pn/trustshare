@@ -134,6 +134,7 @@ def security_activity(category: str = "all", limit: int = Query(50, ge=1, le=100
         "password": ["password_changed", "password_change_failed", "password_recovery_requested", "password_recovery_completed"],
         "session": ["session_created", "session_revoked", "sessions_revoked"],
         "sharing": ["file_share_created", "file_share_revoked", "file_share_changed", "folder_access_granted", "folder_access_changed", "folder_access_revoked"],
+        "files": ["file_trashed", "file_restored", "file_permanently_deleted", "trash_emptied", "trash_partially_emptied", "trash_empty_failed", "file_password_validation_failed", "protected_file_operation_succeeded", "protected_file_operation_failed"],
     }
     query = {"user_id": current_user.id}
     if category != "all":
@@ -142,7 +143,9 @@ def security_activity(category: str = "all", limit: int = Query(50, ge=1, le=100
         query["event_type"] = {"$in": categories[category]}
     collection = mongo_db[ACTIVITY_COLLECTION]
     rows = list(collection.find(query, {"_id": 0, "user_id": 0, "ip_address": 0}).sort("created_at", -1).skip(offset).limit(limit))
-    return {"events": rows, "total": collection.count_documents(query), "offset": offset, "limit": limit}
+    safe_fields = {"event_type", "status", "description", "details", "created_at", "severity", "target_name", "target_email", "provider", "file_id", "folder_id"}
+    safe_rows = [{key: value for key, value in row.items() if key in safe_fields} for row in rows]
+    return {"events": safe_rows, "total": collection.count_documents(query), "offset": offset, "limit": limit}
 
 
 @router.get("/alerts")

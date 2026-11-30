@@ -1696,6 +1696,8 @@ function SvgIcon({ name, className }) {
 function TrashConfirmationDialog({ dialog, busy, onCancel, onConfirm }) {
   const dialogRef = useRef(null);
   const cancelRef = useRef(null);
+  const [password, setPassword] = useState("");
+  const [actionError, setActionError] = useState("");
   useEffect(() => {
     const previouslyFocused = document.activeElement;
     cancelRef.current?.focus();
@@ -1719,17 +1721,34 @@ function TrashConfirmationDialog({ dialog, busy, onCancel, onConfirm }) {
     };
   }, [busy, onCancel]);
   const empty = dialog.kind === "empty";
+  const restore = dialog.kind === "restore";
+  const protectedFile = Boolean(dialog.item?.is_password_protected);
+  const protectedFolder = Boolean(dialog.item?.folder_password_protected);
+  const confirm = async (event) => {
+    event.preventDefault();
+    setActionError("");
+    try {
+      await onConfirm({ password: protectedFile ? password : null });
+    } catch (error) {
+      setActionError(error.response?.status === 403
+        ? "Incorrect file password. Please try again."
+        : getTrashErrorMessage(error, "The action could not be completed. Try again."));
+    }
+  };
   return <div className="ts-dialog-backdrop trash-dialog-backdrop">
-    <section className="ts-dialog trash-confirmation" role="alertdialog" aria-modal="true" aria-labelledby="trash-dialog-title" aria-describedby="trash-dialog-description" ref={dialogRef} tabIndex={-1}>
+    <form className="ts-dialog trash-confirmation" role="alertdialog" aria-modal="true" aria-labelledby="trash-dialog-title" aria-describedby="trash-dialog-description" ref={dialogRef} tabIndex={-1} onSubmit={confirm}>
       <div className="ts-dialog-icon trash-dialog-icon"><SvgIcon name="trash" /></div>
-      <span className="ts-dialog-eyebrow">PERMANENT ACTION</span>
-      <h2 id="trash-dialog-title">{empty ? "Empty Trash?" : "Delete permanently?"}</h2>
-      <p id="trash-dialog-description">{empty ? <>This will permanently delete <strong>{dialog.count} {dialog.count === 1 ? "file" : "files"}</strong> in Trash. This action cannot be undone.</> : <>Permanently delete <strong>{dialog.item?.original_name || "this file"}</strong>? The encrypted file and its stored content will be removed.</>}</p>
+      <span className="ts-dialog-eyebrow">{restore ? "FILE PASSWORD REQUIRED" : "PERMANENT ACTION"}</span>
+      <h2 id="trash-dialog-title">{empty ? "Empty Trash?" : restore ? "Restore protected file?" : "Delete permanently?"}</h2>
+      <p id="trash-dialog-description">{empty ? <>This will permanently delete eligible unprotected files from Trash. <strong>{dialog.protectedCount || 0} protected {dialog.protectedCount === 1 ? "file will" : "files will"} be retained</strong> until their required file or folder passwords are verified.</> : restore ? <>Restore <strong>{dialog.item?.original_name || "this file"}</strong> to its original location when available.</> : <>Permanently delete <strong>{dialog.item?.original_name || "this file"}</strong>? The encrypted file and its stored content will be removed.</>}</p>
+      {protectedFolder && dialog.folderUnlockToken && <p className="settings-hint">Parent folder access verified for this operation.</p>}
+      {protectedFile && <label className="trash-password-field">File password<input type="password" value={password} onChange={(event) => setPassword(event.target.value)} autoComplete="current-password" required maxLength={128} aria-describedby={actionError ? "trash-password-error" : undefined} /></label>}
+      {actionError && <p className="trash-dialog-error" role="alert" id="trash-password-error">{actionError}</p>}
       <div className="ts-dialog-actions">
         <button type="button" className="ts-dialog-cancel" onClick={onCancel} disabled={busy} ref={cancelRef}>Cancel</button>
-        <button type="button" className="ts-dialog-confirm trash-dialog-delete" onClick={onConfirm} disabled={busy}>{busy ? "Deleting…" : empty ? "Empty Trash" : "Delete permanently"}</button>
+        <button type="submit" className={`ts-dialog-confirm ${restore ? "" : "trash-dialog-delete"}`} disabled={busy || (protectedFile && !password)}>{busy ? (restore ? "Restoring…" : "Deleting…") : empty ? "Empty Trash" : restore ? "Restore file" : "Delete permanently"}</button>
       </div>
-    </section>
+    </form>
   </div>;
 }
 
@@ -1804,7 +1823,7 @@ function FileVersionsDialog({ file, onClose, getAccess, onUpdated, formatSize })
   }
   async function restore(version) {
     setBusy(`restore:${version.id}`); setError("");
-    try { const credentials = await getAccess(file); if (!credentials) return; await restoreFileVersion(file.id, version.id, credentials.folderUnlockToken); await refresh(); await onUpdated(credentials); }
+    try { const credentials = await getAccess(file); if (!credentials) return; await restoreFileVersion(file.id, version.id, credentials.password, credentials.folderUnlockToken); await refresh(); await onUpdated(credentials); }
     catch (err) { setError(getApiErrorMessage(err) || "Could not restore this version."); }
     finally { setBusy(""); }
   }
@@ -1881,6 +1900,8 @@ function DashboardPage() {
   const [shareMutationBusy, setShareMutationBusy] = useState(false);
   const [recentUploads, setRecentUploads] = useState(null);
   const [activityEntries, setActivityEntries] = useState(null);
+  const [activityCategory, setActivityCategory] = useState("all");
+  const [activityStatus, setActivityStatus] = useState("all");
   const [shareDashboard, setShareDashboard] = useState(null);
   const [gmailStatus, setGmailStatus] = useState(null);
   const [gmailStatusError, setGmailStatusError] = useState("");
@@ -1966,28 +1987,36 @@ function DashboardPage() {
         ? await getParentFolderPassword(item)
         : null;
       if (item.folder_password_protected && !folderUnlock) return;
-      await restoreTrashedFile(item.id, folderUnlock);
-      setTrashItems((current) => current.filter((entry) => entry.id !== item.id));
-      setTrashNotice({ kind: "success", message: `${item.original_name} was restored.` });
-      void refreshTrash();
-      listFiles().then((rows) => setAllFiles(rows)).catch(() => {});
+      if (item.is_password_protected) {
+        setTrashDialog({ kind: "restore", item, folderUnlockToken: folderUnlock });
+        return;
+      }
+      await completeTrashRestore(item, null, folderUnlock);
     } catch (err) {
       setTrashNotice({ kind: "error", message: getTrashErrorMessage(err, "Could not restore this file. Try again.") });
     } finally { setTrashBusy(""); }
   }
 
-  async function permanentlyDeleteTrashItem(item) {
+  async function completeTrashRestore(item, password, folderUnlockToken) {
     setTrashBusy(String(item.id));
-    setTrashError("");
-    setTrashNotice("");
     try {
-      await permanentlyDeleteTrashedFile(item.id);
+      await restoreTrashedFile(item.id, password, folderUnlockToken);
+      setTrashItems((current) => current.filter((entry) => entry.id !== item.id));
+      setTrashDialog(null);
+      setTrashNotice({ kind: "success", message: `${item.original_name} was restored.` });
+      void refreshTrash();
+      listFiles().then((rows) => setAllFiles(rows)).catch(() => {});
+    } finally { setTrashBusy(""); }
+  }
+
+  async function permanentlyDeleteTrashItem(item, password, folderUnlockToken) {
+    setTrashBusy(String(item.id));
+    try {
+      await permanentlyDeleteTrashedFile(item.id, password, folderUnlockToken);
       const refreshed = await refreshTrash();
       setTrashDialog(null);
       if (refreshed) setTrashNotice({ kind: "success", message: `${item.original_name} was permanently deleted.` });
       else setTrashNotice({ kind: "error", message: "The file was deleted, but the Trash list could not be refreshed." });
-    } catch (err) {
-      setTrashNotice({ kind: "error", message: getTrashErrorMessage(err, "Could not permanently delete this file. Try again.") });
     } finally { setTrashBusy(""); }
   }
 
@@ -1999,24 +2028,50 @@ function DashboardPage() {
       const result = await emptyTrash();
       const refreshed = await refreshTrash();
       setTrashDialog(null);
-      if (result?.failed_count) {
-        setTrashNotice({ kind: "error", message: `${result.deleted_count} file(s) permanently deleted; ${result.failed_count} could not be removed and remain in Trash.` });
+      const deletedCount = Number(result?.deleted_count) || 0;
+      const protectedCount = Number(result?.protected_retained_count) || 0;
+      const failedCount = Number(result?.failed_count) || 0;
+      const retainedItems = result?.protected_retained || [];
+      const retainedNames = retainedItems.map((item) => item.original_name).filter(Boolean);
+      if (protectedCount) {
+        const fileProtectedCount = retainedItems.filter((item) => item.protection_reason?.includes("file_password")).length;
+        const folderProtectedCount = retainedItems.filter((item) => item.protection_reason?.includes("folder_password")).length;
+        const reasons = [fileProtectedCount && `${fileProtectedCount} file-level protected`, folderProtectedCount && `${folderProtectedCount} parent-folder protected`].filter(Boolean).join(" and ");
+        let message = `Trash partially emptied. ${deletedCount} ${deletedCount === 1 ? "file was" : "files were"} permanently deleted. ${protectedCount} protected ${protectedCount === 1 ? "file was" : "files were"} retained${reasons ? ` (${reasons})` : ""} because required passwords were not verified.`;
+        if (retainedNames.length) message += ` Retained: ${retainedNames.slice(0, 5).join(", ")}${retainedNames.length > 5 ? ` and ${retainedNames.length - 5} more` : ""}.`;
+        if (failedCount) message += ` ${failedCount} additional ${failedCount === 1 ? "file could" : "files could"} not be removed and remain in Trash.`;
+        if (!refreshed) message += " The Trash list could not be refreshed.";
+        setTrashNotice({ kind: failedCount ? "error" : "success", message });
+      } else if (failedCount) {
+        setTrashNotice({ kind: "error", message: `Trash partially emptied. ${deletedCount} ${deletedCount === 1 ? "file was" : "files were"} permanently deleted; ${failedCount} could not be removed and remain in Trash.` });
       } else if (refreshed) {
-        setTrashNotice({ kind: "success", message: `${result?.deleted_count ?? trashItems.length} file(s) permanently deleted.` });
+        setTrashNotice({ kind: "success", message: `${deletedCount} ${deletedCount === 1 ? "file was" : "files were"} permanently deleted.` });
       } else {
         setTrashNotice({ kind: "error", message: "Trash was emptied, but the list could not be refreshed." });
       }
-    } catch (err) {
-      setTrashNotice({ kind: "error", message: getTrashErrorMessage(err, "Could not empty Trash. No success was reported; refresh and retry.") });
     } finally { setTrashBusy(""); }
   }
 
   const closeTrashDialog = useCallback(() => setTrashDialog(null), []);
   const dismissTrashNotice = useCallback(() => setTrashNotice(null), []);
-  function confirmTrashDialog() {
+  async function confirmTrashDialog(password) {
     if (!trashDialog) return;
     if (trashDialog.kind === "empty") return emptyUserTrash();
-    return permanentlyDeleteTrashItem(trashDialog.item);
+    const credentials = typeof password === "object" && password !== null ? password : { password };
+    if (trashDialog.kind === "restore") return completeTrashRestore(trashDialog.item, credentials.password, trashDialog.folderUnlockToken);
+    return permanentlyDeleteTrashItem(trashDialog.item, credentials.password, trashDialog.folderUnlockToken);
+  }
+
+  async function openPermanentTrashDelete(item) {
+    try {
+      const folderUnlockToken = item.folder_password_protected
+        ? await getParentFolderPassword(item, true)
+        : null;
+      if (item.folder_password_protected && !folderUnlockToken) return;
+      setTrashDialog({ kind: "file", item, folderUnlockToken });
+    } catch (err) {
+      setTrashNotice({ kind: "error", message: getTrashErrorMessage(err, "Folder authorization could not be verified.") });
+    }
   }
 
   const [fileToDelete, setFileToDelete] = useState(null);
@@ -3855,7 +3910,7 @@ async function confirmDeleteFile(targetFile = fileToDelete) {
     const refreshSequence = ++dashboardPanelRefreshSequence.current;
     setDashboardPanelLoading({ uploads: true, activity: true, shares: true });
     const [uploadsResult, activityResult, sharesResult] = await Promise.allSettled([
-      getRecentUploads(), getDashboardActivity(), getDashboardShares(),
+      getRecentUploads(), getDashboardActivity(20, 0, activityCategory, activityStatus), getDashboardShares(),
     ]);
     if (refreshSequence !== dashboardPanelRefreshSequence.current) return;
     setRecentUploads(uploadsResult.status === "fulfilled" ? uploadsResult.value : null);
@@ -3871,10 +3926,10 @@ async function confirmDeleteFile(targetFile = fileToDelete) {
     setDashboardPanelLoading({ uploads: false, activity: false, shares: false });
   }
 
-  async function refreshDashboardActivity() {
+  async function refreshDashboardActivity(category = activityCategory, status = activityStatus) {
     setDashboardPanelLoading((current) => ({ ...current, activity: true }));
     try {
-      const entries = await getDashboardActivity();
+      const entries = await getDashboardActivity(20, 0, category, status);
       setActivityEntries(entries);
       setActivityHasMore(entries.length === 20);
       setDashboardPanelErrors((current) => ({ ...current, activity: "" }));
@@ -3917,7 +3972,7 @@ async function confirmDeleteFile(targetFile = fileToDelete) {
     if (!activityHasMore || loadingMoreActivity) return;
     setLoadingMoreActivity(true);
     try {
-      const next = await getDashboardActivity(20, activityEntries?.length || 0);
+      const next = await getDashboardActivity(20, activityEntries?.length || 0, activityCategory, activityStatus);
       setActivityEntries((current) => [...(current || []), ...next]);
       setActivityHasMore(next.length === 20);
     } catch (err) {
@@ -4172,18 +4227,18 @@ async function confirmDeleteFile(targetFile = fileToDelete) {
         {isTrashPage && <>
           <header className="trash-page-header">
             <div className="trash-page-heading"><span className="trash-page-icon"><SvgIcon name="trash" /></span><div><span className="trash-page-kicker">FILE MANAGEMENT</span><h1>Trash</h1><p>Restore files or permanently remove them from your encrypted storage.</p></div></div>
-            <div className="trash-page-actions"><span className="trash-item-count">{trashItems.length} {trashItems.length === 1 ? "item" : "items"}</span><button type="button" className="button" onClick={refreshTrash} disabled={trashLoading || Boolean(trashBusy)}><SvgIcon name="history" />{trashLoading ? "Refreshing…" : "Refresh"}</button>{trashItems.length > 0 && <button type="button" className="button trash-empty-action" onClick={() => setTrashDialog({ kind: "empty", count: trashItems.length })} disabled={trashLoading || Boolean(trashBusy)}>Empty Trash</button>}</div>
+            <div className="trash-page-actions"><span className="trash-item-count">{trashItems.length} {trashItems.length === 1 ? "item" : "items"}</span><button type="button" className="button" onClick={refreshTrash} disabled={trashLoading || Boolean(trashBusy)}><SvgIcon name="history" />{trashLoading ? "Refreshing…" : "Refresh"}</button>{trashItems.length > 0 && <button type="button" className="button trash-empty-action" onClick={() => setTrashDialog({ kind: "empty", count: trashItems.length, protectedCount: trashItems.filter((item) => item.is_password_protected || item.folder_password_protected).length })} disabled={trashLoading || Boolean(trashBusy)}>Empty Trash</button>}</div>
           </header>
           <section className="workspace-files-card dashboard-detail-page trash-page-card" aria-labelledby="trash-files-heading">
             <div className="files-card-heading"><div><h2 id="trash-files-heading">Deleted files</h2><p>Files remain encrypted while in Trash. No automatic deletion policy is configured.</p></div>{!trashLoading && trashItems.length > 0 && <span className="trash-size-total">{formatSize(trashItems.reduce((total, item) => total + (Number(item.size_bytes) || 0), 0))} total</span>}</div>
             {trashError && <div className="trash-feedback trash-feedback-error" role="alert"><span>{trashError}</span><button type="button" className="button" onClick={refreshTrash} disabled={trashLoading}>Retry</button></div>}
             {trashLoading ? <div className="trash-loading" role="status"><span className="trash-spinner" aria-hidden="true"/>Loading Trash…</div> : trashError && !trashItems.length ? null : trashItems.length === 0 ? <div className="folder-empty trash-empty-state"><span><SvgIcon name="trash" /></span><h3>Your Trash is empty</h3><p>Files you delete will appear here. You can restore them or permanently delete them at any time.</p><button className="button" type="button" onClick={() => navigate("/dashboard/files")}>Go to My Files</button></div> : <div className="file-list trash-file-list">{trashItems.map((item) => <article className="workspace-file-row trash-file-row" key={item.id}>
               <span className="workspace-file-icon trash-file-type" aria-hidden="true">{fileIcon(item.original_name)}</span>
-              <div className="workspace-file-info trash-file-info"><strong title={item.original_name}>{item.original_name || "Untitled file"}</strong><small>{item.content_type || "Unknown file type"} <span aria-hidden="true">·</span> {formatSize(item.size_bytes)}</small><small>Deleted <time dateTime={item.deleted_at || undefined}>{item.deleted_at ? new Date(item.deleted_at).toLocaleString() : "Date unavailable"}</time><span aria-hidden="true">·</span> {item.folder_name ? `From ${item.folder_name}` : "Original folder unavailable"}</small></div>
-              <div className="workspace-file-actions trash-file-actions"><button type="button" disabled={Boolean(trashBusy) || trashLoading} onClick={() => restoreTrashItem(item)}>{trashBusy === String(item.id) ? "Restoring…" : "Restore"}</button><button type="button" className="delete-file-button" disabled={Boolean(trashBusy) || trashLoading} onClick={() => setTrashDialog({ kind: "file", item })}>Delete permanently</button></div>
+              <div className="workspace-file-info trash-file-info"><strong title={item.original_name}>{item.original_name || "Untitled file"}{item.is_password_protected && <span className="trash-protected-badge">Password protected</span>}</strong><small>{item.content_type || "Unknown file type"} <span aria-hidden="true">·</span> {formatSize(item.size_bytes)}</small><small>Deleted <time dateTime={item.deleted_at || undefined}>{item.deleted_at ? new Date(item.deleted_at).toLocaleString() : "Date unavailable"}</time><span aria-hidden="true">·</span> {item.folder_name ? `From ${item.folder_name}` : "Original folder unavailable"}</small></div>
+              <div className="workspace-file-actions trash-file-actions"><button type="button" disabled={Boolean(trashBusy) || trashLoading} onClick={() => restoreTrashItem(item)}>{trashBusy === String(item.id) ? "Restoring…" : "Restore"}</button><button type="button" className="delete-file-button" disabled={Boolean(trashBusy) || trashLoading} onClick={() => openPermanentTrashDelete(item)}>Delete permanently</button></div>
             </article>)}</div>}
           </section>
-        {trashDialog && <TrashConfirmationDialog dialog={trashDialog} busy={Boolean(trashBusy)} onCancel={closeTrashDialog} onConfirm={confirmTrashDialog} />}
+        {trashDialog && <TrashConfirmationDialog key={`${trashDialog.kind}-${trashDialog.item?.id || "all"}`} dialog={trashDialog} busy={Boolean(trashBusy)} onCancel={closeTrashDialog} onConfirm={confirmTrashDialog} />}
         </>}
         {isTrashPage && <TrashToast notice={trashNotice} onDismiss={dismissTrashNotice} />}
         {isSharedByMePage && <section className="workspace-welcome"><div><span className="insights-eyebrow">COLLABORATION</span><h1>Shared by me</h1><p>Review your current sharing invitations and access status below.</p></div></section>}
@@ -4198,7 +4253,7 @@ async function confirmDeleteFile(targetFile = fileToDelete) {
         </section>}
 
         {isActivityPage && <section className="workspace-files-card dashboard-insight-card dashboard-detail-page">
-          <div className="files-card-heading"><div><h2>Activity log</h2><p>Recent actions recorded for your account.</p></div><button type="button" className="button" onClick={refreshDashboardPanels}>Refresh</button></div>
+          <div className="files-card-heading"><div><h2>Activity log</h2><p>Recent actions recorded for your account.</p></div><div className="activity-filter-controls"><label>Category<select aria-label="Filter activity by category" value={activityCategory} onChange={(event) => { const value = event.target.value; setActivityCategory(value); void refreshDashboardActivity(value, activityStatus); }}><option value="all">All activity</option><option value="files">Files</option><option value="security">Security</option><option value="sharing">Sharing</option><option value="account">Account</option></select></label><label>Result<select aria-label="Filter activity by result" value={activityStatus} onChange={(event) => { const value = event.target.value; setActivityStatus(value); void refreshDashboardActivity(activityCategory, value); }}><option value="all">All results</option><option value="success">Success</option><option value="partial">Partial</option><option value="failed">Failed</option><option value="blocked">Blocked</option></select></label><button type="button" className="button" onClick={refreshDashboardActivity} disabled={dashboardPanelLoading.activity}>Refresh</button></div></div>
           {dashboardPanelErrors.activity && <p className="dashboard-empty" role="alert">{dashboardPanelErrors.activity} <button type="button" className="button" onClick={refreshDashboardActivity}>Retry</button></p>}
           {activityEntries === null ? <p className="dashboard-empty">{dashboardPanelLoading.activity ? "Loading activity log..." : "Activity log could not be loaded."}</p> : activityEntries.length === 0 ? <p className="dashboard-empty">No activity recorded yet.</p> : <div className="dashboard-activity-list">{activityEntries.map((entry) => <div className="dashboard-activity-row" key={entry.id}>
             <span><strong>{entry.action}{entry.target_name ? ` · ${entry.target_name}` : ""}</strong><small>{new Date(entry.created_at).toLocaleString()}</small></span>

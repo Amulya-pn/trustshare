@@ -13,7 +13,7 @@ import app.auth as auth
 import app.database as database
 import app.routes_files as routes_files
 import app.routes_folders as routes_folders
-from app.models import Folder, FolderShare, StoredFile, User, FileShare
+from app.models import FileVersion, Folder, FolderShare, StoredFile, User, FileShare
 from app.routes_folders import (
     create_folder,
     delete_folder,
@@ -74,6 +74,8 @@ class FakeDb:
             return FakeQuery(self.folders)
         if model is StoredFile:
             return FakeQuery(self.files)
+        if model is FileVersion:
+            return FakeQuery([])
         raise AssertionError(f"Unexpected model: {model}")
 
     def add(self, record):
@@ -168,6 +170,64 @@ class FolderRouteTests(unittest.TestCase):
         self.assertIsNone(stored_file.folder_id)
         self.assertEqual(db.files, [stored_file])
         self.assertEqual(db.folders, [])
+
+    def _folder_delete_http_app(self, db, user):
+        app=FastAPI(); app.include_router(routes_folders.router)
+        app.dependency_overrides[auth.get_current_user]=lambda:user
+        app.dependency_overrides[auth.get_db]=lambda:db
+        return app
+
+    def test_http_delete_folder_removes_only_unprotected_children(self):
+        user=self.user_a
+        folder=Folder(id=31,name="Plain",owner_id=user.id,password_hash=None)
+        file=SimpleNamespace(id=41,owner_id=user.id,folder_id=folder.id,stored_name="plain.enc",storage_backend="local",password_hash=None)
+        class TrackingDb(FakeDb):
+            versions=[]
+            def query(self,model):
+                return FakeQuery(self.versions) if model is FileVersion else super().query(model)
+            def delete(self,record):
+                self.deleted.append(record)
+                if record in self.folders: self.folders.remove(record)
+                if record in self.files: self.files.remove(record)
+                if record in self.versions: self.versions.remove(record)
+        db=TrackingDb([folder],[file])
+        version=SimpleNamespace(id=61,file_id=file.id,owner_id=user.id,stored_name="old-version.enc",storage_backend="local")
+        db.versions=[version]
+        app=self._folder_delete_http_app(db,user)
+        with patch.object(routes_folders.storage_service,"get_object",return_value=b"encrypted"), patch.object(routes_folders.storage_service,"delete_object") as delete:
+            with TestClient(app) as client:
+                response=client.delete(f"/folders/{folder.id}",params={"action":"delete_files"})
+        self.assertEqual(response.status_code,204,response.text)
+        self.assertEqual(delete.call_count,2)
+        self.assertEqual(db.files,[]); self.assertEqual(db.folders,[])
+        self.assertEqual(db.versions,[])
+
+    def test_http_delete_folder_retains_protected_mixed_children_before_storage_access(self):
+        user=self.user_a
+        folder=Folder(id=32,name="Mixed",owner_id=user.id,password_hash=None)
+        plain=SimpleNamespace(id=51,owner_id=user.id,folder_id=folder.id,stored_name="plain.enc",storage_backend="local",password_hash=None)
+        protected=SimpleNamespace(id=52,owner_id=user.id,folder_id=folder.id,stored_name="protected.enc",storage_backend="local",password_hash="stored-hash")
+        db=FakeDb([folder],[plain,protected]); app=self._folder_delete_http_app(db,user)
+        with patch.object(routes_folders.storage_service,"get_object") as get_object, patch.object(routes_folders.storage_service,"delete_object") as delete_object:
+            with TestClient(app) as client:
+                response=client.delete(f"/folders/{folder.id}",params={"action":"delete_files"})
+        self.assertEqual(response.status_code,409,response.text)
+        self.assertIn("password-protected",response.json()["detail"])
+        get_object.assert_not_called(); delete_object.assert_not_called()
+        self.assertEqual(db.folders,[folder]); self.assertEqual(db.files,[plain,protected])
+
+    def test_http_folder_delete_enforces_owner_and_folder_password(self):
+        folder=Folder(id=33,name="Locked",owner_id=self.user_a.id,password_hash=routes_folders.hash_folder_password("folder-secret"))
+        db=FakeDb([folder],[])
+        with TestClient(self._folder_delete_http_app(db,self.user_b)) as client:
+            stranger=client.request("DELETE",f"/folders/{folder.id}",params={"action":"delete_files"},json={"folder_password":"folder-secret"})
+        self.assertEqual(stranger.status_code,404)
+        with TestClient(self._folder_delete_http_app(db,self.user_a)) as client:
+            missing=client.request("DELETE",f"/folders/{folder.id}",params={"action":"delete_files"},json={})
+            wrong=client.request("DELETE",f"/folders/{folder.id}",params={"action":"delete_files"},json={"folder_password":"wrong"})
+            valid=client.request("DELETE",f"/folders/{folder.id}",params={"action":"delete_files"},json={"folder_password":"folder-secret"})
+        self.assertEqual(missing.status_code,403); self.assertEqual(wrong.status_code,403)
+        self.assertEqual(valid.status_code,204,valid.text)
 
 
 class FolderShareFakeDb:

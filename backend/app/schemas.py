@@ -70,6 +70,19 @@ class FileDownloadRequest(BaseModel):
     folder_unlock_token: str | None = None
 
 
+class FileLifecycleRequest(BaseModel):
+    """Credentials for a single owner-authorized file lifecycle operation."""
+
+    password: str | None = Field(default=None, max_length=128)
+    folder_password: str | None = Field(default=None, max_length=128)
+
+
+class FolderDeletionRequest(BaseModel):
+    """Folder credentials submitted in a request body, never a URL."""
+
+    folder_password: str | None = Field(default=None, max_length=128)
+
+
 class FileShareRequest(BaseModel):
     recipient_email: EmailStr
     permission: str = "download"

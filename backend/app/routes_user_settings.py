@@ -16,6 +16,22 @@ from app.database import mongo_db, redis_client
 
 router = APIRouter(prefix="/account", tags=["User Settings"])
 
+ACTIVITY_EXPORT_FIELDS = frozenset({
+    "event_type", "description", "details", "created_at", "status",
+    "provider", "file_id", "folder_id", "target_email", "target_name",
+    "severity",
+})
+
+
+def account_activity_export_projection() -> dict[str, int]:
+    """Return a MongoDB-valid, explicit inclusion projection."""
+    projection = {"_id": 0, **{field: 1 for field in sorted(ACTIVITY_EXPORT_FIELDS)}}
+    included = {key for key, value in projection.items() if value == 1}
+    excluded = {key for key, value in projection.items() if value == 0 and key != "_id"}
+    if included and excluded:
+        raise ValueError("MongoDB projections cannot mix inclusion and exclusion fields.")
+    return projection
+
 DEFAULT_PREFERENCES = {
     "appearance": {"theme": "dark", "density": "comfortable", "sidebar_collapsed": False},
     "notifications": {"in_app": {"sharing": True, "collaboration": True, "expirations": True}},
@@ -131,7 +147,8 @@ def export_account_data(current_user: User = Depends(get_current_user), db: Sess
     folders = db.query(Folder).filter(Folder.owner_id == current_user.id).all()
     file_shares = db.query(FileShare).filter(FileShare.owner_id == current_user.id).all()
     folder_shares = db.query(FolderShare).filter(FolderShare.owner_id == current_user.id).all()
-    activity = list(mongo_db[ACTIVITY_COLLECTION].find({"user_id": current_user.id}, {"_id": 0, "user_id": 0, "ip_address": 0}).sort("created_at", -1).limit(500))
+    activity_fields = account_activity_export_projection()
+    activity = list(mongo_db[ACTIVITY_COLLECTION].find({"user_id": current_user.id}, activity_fields).sort("created_at", -1).limit(500))
     row = _preference_record(current_user.id, db)
     payload = {
         "exported_at": datetime.now(timezone.utc).isoformat(),
@@ -141,7 +158,14 @@ def export_account_data(current_user: User = Depends(get_current_user), db: Sess
         "folders": [{"name": item.name, "created_at": item.created_at.isoformat() if item.created_at else None} for item in folders],
         "shares_created": [{"file_id": share.file_id, "recipient_email": share.recipient_email, "permission": share.permission, "revoked": share.revoked, "created_at": share.created_at.isoformat() if share.created_at else None, "expires_at": share.expires_at.isoformat() if share.expires_at else None} for share in file_shares],
         "folder_shares_created": [{"folder_id": share.folder_id, "recipient_email": share.recipient_email, "permission": share.permission, "revoked": share.revoked, "created_at": share.created_at.isoformat() if share.created_at else None, "expires_at": share.expires_at.isoformat() if share.expires_at else None} for share in folder_shares],
-        "recent_activity": [{key: (value.isoformat() if hasattr(value, "isoformat") else value) for key, value in event.items()} for event in activity],
+        "recent_activity": [
+            {
+                key: (value.isoformat() if hasattr(value, "isoformat") else value)
+                for key, value in event.items()
+                if key in ACTIVITY_EXPORT_FIELDS
+            }
+            for event in activity
+        ],
     }
     return JSONResponse(payload, headers={"Content-Disposition": "attachment; filename=trustshare-account-export.json", "Cache-Control": "no-store"})
 
@@ -159,7 +183,15 @@ def get_deletion_request(current_user: User = Depends(get_current_user)):
 def request_account_deletion(data: DeletionRequestConfirmation, current_user: User = Depends(get_current_user)):
     if data.confirmation != "DELETE":
         raise HTTPException(status_code=422, detail="Type DELETE to confirm this request.")
-    if current_user.hashed_password and (not data.current_password or not verify_password(data.current_password, current_user.hashed_password)):
+    if not current_user.hashed_password:
+        raise HTTPException(
+            status_code=403,
+            detail=(
+                "This account has no password-based reauthentication method. "
+                "Contact support to request manual account-deletion review."
+            ),
+        )
+    if not data.current_password or not verify_password(data.current_password, current_user.hashed_password):
         raise HTTPException(status_code=403, detail="Current password is incorrect.")
     collection = mongo_db["account_deletion_requests"]
     existing = collection.find_one({"user_id": current_user.id, "status": "pending_manual_review"}, {"_id": 0})

@@ -224,9 +224,14 @@ export async function downloadFileVersion(fileId, versionId, password = null, fo
   }, { responseType: "blob" });
 }
 
-export async function restoreFileVersion(fileId, versionId, folderUnlockToken = null) {
-  const headers = folderUnlockToken ? { "X-Folder-Unlock-Token": folderUnlockToken } : undefined;
-  return (await api.post(`/files/${fileId}/versions/${versionId}/restore`, {}, { headers })).data;
+export async function restoreFileVersion(fileId, versionId, password = null, folderUnlockToken = null, folderPassword = null) {
+  const headers = folderUnlockToken
+    ? { "X-Folder-Unlock-Token": folderUnlockToken }
+    : undefined;
+  return (await api.post(`/files/${fileId}/versions/${versionId}/restore`, {
+    ...(password ? { password } : {}),
+    ...(folderPassword ? { folder_password: folderPassword } : {}),
+  }, { headers })).data;
 }
 
 export async function downloadFile(
@@ -302,8 +307,8 @@ export async function getRecentUploads(limit = 20, offset = 0) {
   return (await api.get("/files/dashboard/recent-uploads", { params: { limit, offset } })).data;
 }
 
-export async function getDashboardActivity(limit = 20, offset = 0) {
-  return (await api.get("/files/dashboard/activity", { params: { limit, offset } })).data;
+export async function getDashboardActivity(limit = 20, offset = 0, category = "all", status = "all") {
+  return (await api.get("/files/dashboard/activity", { params: { limit, offset, category, ...(status !== "all" ? { status } : {}) } })).data;
 }
 
 export async function getDashboardShares() {
@@ -338,15 +343,12 @@ export async function deleteFile(
   password = null,
   folderUnlockToken = null
 ) {
-  const params = {};
-
-  if (password) params.password = password;
   const headers = folderUnlockToken
     ? { "X-Folder-Unlock-Token": folderUnlockToken }
     : undefined;
 
   await api.delete(`/files/${fileId}`, {
-    params: Object.keys(params).length ? params : undefined,
+    data: password ? { password } : {},
     headers,
   });
 }
@@ -355,14 +357,24 @@ export async function listTrash() {
   return (await api.get("/files/trash")).data;
 }
 
-export async function restoreTrashedFile(fileId, folderUnlockToken = null) {
-  return (await api.post(`/files/trash/${fileId}/restore`, null, {
-    headers: folderUnlockToken ? { "X-Folder-Unlock-Token": folderUnlockToken } : undefined,
-  })).data;
+export async function restoreTrashedFile(fileId, password = null, folderUnlockToken = null, folderPassword = null) {
+  const headers = folderUnlockToken
+    ? { "X-Folder-Unlock-Token": folderUnlockToken }
+    : undefined;
+  return (await api.post(`/files/trash/${fileId}/restore`, {
+    ...(password ? { password } : {}),
+    ...(folderPassword ? { folder_password: folderPassword } : {}),
+  }, { headers })).data;
 }
 
-export async function permanentlyDeleteTrashedFile(fileId) {
-  await api.delete(`/files/trash/${fileId}`);
+export async function permanentlyDeleteTrashedFile(fileId, password = null, folderUnlockToken = null, folderPassword = null) {
+  const headers = folderUnlockToken
+    ? { "X-Folder-Unlock-Token": folderUnlockToken }
+    : undefined;
+  await api.delete(`/files/trash/${fileId}`, { data: {
+    ...(password ? { password } : {}),
+    ...(folderPassword ? { folder_password: folderPassword } : {}),
+  }, headers });
 }
 
 export async function emptyTrash() {
@@ -455,13 +467,13 @@ export async function deleteEmptyFolder(folderId, unlockToken = null) {
 export async function deleteFolder(
   folderId,
   action = "keep_files",
-  unlockToken = null
+  folderPassword = null
 ) {
   await api.delete(`/folders/${folderId}`, {
     params: {
       action,
     },
-    headers: unlockToken ? { "X-Folder-Unlock-Token": unlockToken } : undefined,
+    data: folderPassword ? { folder_password: folderPassword } : {},
   });
 }
 

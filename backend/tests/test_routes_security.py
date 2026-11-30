@@ -3,7 +3,7 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 
 import app.auth as auth
@@ -30,6 +30,28 @@ class FakeDatabase:
         if model is not StoredFile:
             raise AssertionError("Unexpected database model")
         return FakeStoredFileQuery(self.legacy_count)
+
+
+class FakeActivityCursor:
+    def __init__(self, rows): self.rows=rows
+    def sort(self, *_args): return self
+    def skip(self, _offset): return self
+    def limit(self, _limit): return self
+    def __iter__(self): return iter(self.rows)
+
+
+class FakeSecurityActivityCollection:
+    def __init__(self, rows): self.rows=rows; self.query=None
+    def find(self, query, *_args):
+        self.query=query
+        return FakeActivityCursor([row for row in self.rows if row.get("user_id")==query["user_id"] and row.get("event_type") in query.get("event_type",{}).get("$in",[])])
+    def count_documents(self, query):
+        return sum(row.get("user_id")==query["user_id"] and row.get("event_type") in query.get("event_type",{}).get("$in",[]) for row in self.rows)
+
+
+class FakeSecurityMongo:
+    def __init__(self, collection): self.collection=collection
+    def __getitem__(self, _name): return self.collection
 
 
 class SecurityStatusRouteTests(unittest.TestCase):
@@ -133,6 +155,23 @@ class SecurityStatusRouteTests(unittest.TestCase):
         response_text = response.text.lower()
         self.assertNotIn("account_key", response_text)
         self.assertNotIn("connection_string", response_text)
+
+    def test_security_activity_includes_file_lifecycle_without_sensitive_fields(self):
+        collection=FakeSecurityActivityCollection([
+            {"user_id":1,"event_type":"trash_partially_emptied","status":"partial","details":"3 deleted, 2 retained","password":"never expose","ip_address":"203.0.113.2"},
+            {"user_id":2,"event_type":"trash_partially_emptied","status":"partial"},
+        ])
+        with patch.object(routes_security, "mongo_db", FakeSecurityMongo(collection)):
+            result=routes_security.security_activity(category="files", current_user=SimpleNamespace(id=1), limit=50, offset=0)
+        self.assertEqual(result["total"], 1)
+        self.assertEqual(result["events"][0]["status"], "partial")
+        self.assertNotIn("password", result["events"][0])
+        self.assertNotIn("ip_address", result["events"][0])
+
+    def test_security_activity_rejects_unknown_category(self):
+        with self.assertRaises(HTTPException) as context:
+            routes_security.security_activity(category="unknown", current_user=SimpleNamespace(id=1))
+        self.assertEqual(context.exception.status_code, 422)
 
 
 if __name__ == "__main__":
