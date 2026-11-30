@@ -5,10 +5,12 @@ from unittest.mock import patch
 
 from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
+from starlette.requests import Request
 
 import app.auth as auth
 import app.routes_security as routes_security
-from app.models import StoredFile
+from app.models import AuthSession, StoredFile
+from app.schemas import ChangePasswordRequest
 
 
 class FakeStoredFileQuery:
@@ -172,6 +174,88 @@ class SecurityStatusRouteTests(unittest.TestCase):
         with self.assertRaises(HTTPException) as context:
             routes_security.security_activity(category="unknown", current_user=SimpleNamespace(id=1))
         self.assertEqual(context.exception.status_code, 422)
+
+    def test_password_change_locks_sessions_before_mutating_user(self):
+        events = []
+
+        class TrackedUser:
+            def __init__(self):
+                object.__setattr__(self, "events", events)
+                object.__setattr__(self, "id", 1)
+                object.__setattr__(self, "hashed_password", "old-hash")
+
+            def __setattr__(self, name, value):
+                if name == "hashed_password":
+                    self.events.append("user_password_changed")
+                object.__setattr__(self, name, value)
+
+        class SessionRow:
+            def __init__(self):
+                self.revoked_at = None
+
+        sessions = [SessionRow(), SessionRow()]
+
+        class SessionQuery:
+            def filter(self, *_conditions):
+                return self
+
+            def order_by(self, *_columns):
+                events.append("sessions_ordered")
+                return self
+
+            def with_for_update(self):
+                events.append("sessions_locked")
+                return self
+
+            def all(self):
+                events.append("sessions_loaded")
+                return sessions
+
+        class PasswordChangeDatabase:
+            def query(self, model):
+                if model is not AuthSession:
+                    raise AssertionError("Password change should lock AuthSession rows before changing User")
+                return SessionQuery()
+
+            def commit(self):
+                events.append("committed")
+
+            def rollback(self):
+                events.append("rolled_back")
+
+        request = Request({
+            "type": "http",
+            "method": "POST",
+            "path": "/security/password",
+            "headers": [],
+            "query_string": b"",
+            "client": ("127.0.0.1", 12345),
+        })
+        current_user = TrackedUser()
+        db = PasswordChangeDatabase()
+
+        with (
+            patch.object(routes_security, "enforce_auth_rate_limit"),
+            patch.object(routes_security, "verify_password", return_value=True),
+            patch.object(routes_security, "hash_password", return_value="new-hash"),
+            patch.object(routes_security, "record_activity"),
+        ):
+            result = routes_security.change_password(
+                ChangePasswordRequest(
+                    current_password="old-password",
+                    new_password="new-password",
+                    confirm_password="new-password",
+                ),
+                request,
+                current_user,
+                db,
+            )
+
+        self.assertLess(events.index("sessions_locked"), events.index("user_password_changed"))
+        self.assertLess(events.index("sessions_loaded"), events.index("committed"))
+        self.assertTrue(all(session.revoked_at is not None for session in sessions))
+        self.assertEqual(current_user.hashed_password, "new-hash")
+        self.assertEqual(result, {"status": "password_changed", "sessions_revoked": True})
 
 
 if __name__ == "__main__":

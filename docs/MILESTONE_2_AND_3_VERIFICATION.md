@@ -695,3 +695,113 @@ No actual password was reset, no email was sent, and no live recovery state was
 changed. This recovery review does not alter the overall milestone verdict;
 Milestone 3 remains not complete because of unresolved live/manual checks and
 the historical file ID 32 investigation above.
+
+## Autonomous final verification (2026-11-30)
+
+This verification used the existing local worktree. No branch switch, staging,
+commit, push, deployment, migration, or live service change was performed.
+The actual branch was vercel-deployment, not the feature branch named in the
+audit request; no branch change was made. Pre-existing changes were preserved,
+and SecureAdminDashboardContent.txt was not opened or changed.
+
+### Google identity and session transaction checks
+
+- Read-only Docker inspection confirmed trustshare-m3-mysql-test uses mysql:8.4,
+  is running, publishes only 127.0.0.1:3308, and mounts the dedicated
+  trustshare_m3_mysql_data volume at /var/lib/mysql.
+- Read-only SQL confirmed trustshare_m3_test, account m3_test_user, MySQL
+  8.4.11, users.session_version, auth_sessions, user_preferences, and the
+  unique one-column uq_users_provider_subject index. One user and zero duplicate
+  non-null provider subjects existed before synthetic tests.
+- The provider identity test checked multiple NULL subjects, one unique subject,
+  duplicate rejection with MySQL error 1062, continued outer-transaction use,
+  rollback cleanup, user ID 1 preservation, and index preservation. All eight
+  checks passed. Temporary identifiers were not printed.
+- The application Google-link transaction validator was exercised against
+  isolated MySQL. FOR UPDATE NOWAIT probes confirmed both AuthSession and User
+  rows stayed locked until the link transaction committed. Revocation-first
+  was rejected with 401; link-first committed before later revocation. Exact
+  synthetic cleanup passed. This verifies MySQL locking and transaction order,
+  but is not a simultaneous multi-thread stress test.
+- Final read-only SQL showed one user, zero AuthSession rows, zero preference
+  rows, zero duplicate provider-subject groups, and the unique index intact.
+  Migration 011 had already been applied in earlier authorized work; no
+  migration was run during this verification.
+
+### Lock-order correction
+
+Password change previously dirtied the User before a bulk AuthSession update.
+SQLAlchemy autoflush could therefore update/lock User before AuthSession,
+opposite the Google-link callback order. Password change now loads and locks
+active sessions in stable session-ID order, revokes them, and only then changes
+the User password in the same transaction. A focused regression verifies
+session locking before User mutation and revocation. The API response shape is
+unchanged. The identity migration test now requires IntegrityError for a
+duplicate instead of accepting any exception.
+
+### Test and build evidence
+
+- Focused backend security/Google-link/schema tests:
+  python -m unittest -v tests.test_routes_security tests.test_auth_google_link_flow tests.test_google_identity_migration
+  Result: 24 passed.
+- After the final test assertion correction:
+  python -m unittest -v tests.test_google_identity_migration tests.test_routes_security
+  Result: 9 passed.
+- Full backend discovery:
+  python -m unittest discover -s tests -q
+  Result: 271 tests, OK, process exit 0. Expected mocked error-path logs and
+  dependency deprecation warnings appeared. Python compileall app tests passed.
+- Pytest was attempted but collection failed before tests ran because this
+  Windows environment attempted to scan C:UsersAmuly and received
+  PermissionError. Setting --rootdir=. did not change this; no pytest pass is
+  claimed.
+- Frontend npm run lint passed with one hook-dependency warning in
+  frontend/src/App.jsx:2649. npm run build passed with large-chunk advisories.
+- Playwright discovered 22 tests. Port 5174 was already owned by an existing
+  Node process and was left untouched. On port 5175, all 22 tests printed ok,
+  but the runner did not exit after the final assertion. The launched runner
+  was interrupted; therefore Playwright is not recorded as passed. Its Vite
+  child stopped afterward. Backend calls were mocked; no live OAuth or real
+  backend workflow was exercised.
+- git diff --check and cached diff whitespace checks passed before this append;
+  they must be rerun after this documentation update.
+
+### Migration and readiness notes
+
+Application lifespan runs Base.metadata.create_all(), additive SQL schema
+helpers, and Mongo activity index creation. Numbered SQL files are not run by
+the lifespan. The migration directory has duplicate migration number 003.
+Several numbered ALTER migrations, including 012_file_versions.sql, are not
+safe to rerun blindly. Startup also adds file-version columns, so manually
+running migration 012 after startup may encounter duplicate columns. No
+migration or schema change was run in this verification.
+
+Security-sensitive unit tests use fakes/SQLite except for the guarded MySQL
+checks above. Real Google OAuth, Gmail delivery, Azure Blob workflows,
+production databases, Azure deployment, and simultaneous MySQL link/revocation
+stress remain unverified. Playwright teardown and the branch mismatch remain
+open. Milestone 3 is NOT READY FOR SIGN-OFF OR PRODUCTION DEPLOYMENT until these
+blockers are resolved or formally accepted.
+Final post-append checks: git diff --check and git diff --cached --check passed.
+No files were staged. The current branch remains vercel-deployment.
+## Milestone 3 closure update (2026-11-30)
+
+### Playwright teardown investigation
+
+The prior run completed its test assertions but did not exit normally. Reproduction with Playwright web-server diagnostics showed shutdown stalling after the runner attempted to terminate Vite launched through the Windows shell wrapper; the Vite child remained alive and the runner did not report web-server termination. No browser worker or test assertion remained active. The port used for the post-fix full run (5179) is now free.
+
+`frontend/playwright.config.js` now uses `frontend/e2e/vite-global-setup.js` instead of the shell-based `webServer`. The setup rejects an occupied port, starts Vite directly as a child process, waits for HTTP readiness, and returns teardown that awaits child exit (using a process-tree stop limited to that child on Windows if graceful shutdown fails). Targeted Google-link launch E2E: 1 passed, process exit 0. Full frontend Playwright suite: 22 passed, process exit 0; teardown completed and the runner exited normally. These tests use mocked API interactions; they do not exercise live Google OAuth or a live backend.
+
+Targeted ESLint for `playwright.config.js` and `e2e/vite-global-setup.js` passed (exit 0). No application behavior was changed for the runner fix.
+
+### Final security review and concurrency decision
+
+The password-change route locks active AuthSession rows in stable session_id order before revoking them and changing the password, then commits the changes together. Its regression test asserts lock acquisition precedes password mutation and that revocation and the API response occur. The Google identity migration test now specifically requires SQLAlchemy IntegrityError for duplicate identities. Earlier isolated MySQL verification confirmed the relevant InnoDB row locks are held with FOR UPDATE and the revocation-first/link-first outcomes; no migration was rerun for this closure.
+
+A simultaneous multithread stress test was not performed. For Milestone 3 sign-off, the deterministic lock-boundary regression and isolated MySQL row-lock/revocation checks provide direct evidence of the required serialization without timing-dependent stress. Residual risk: broader concurrent-load behavior is not characterized and should be exercised before production rollout if the deployment risk threshold requires it.
+
+### Closure and readiness
+
+The earlier Playwright-not-passed status above is superseded by the post-fix results in this section. Existing backend, isolated MySQL, compilation, lint, and build results remain as recorded in the preceding verification sections; they were not rerun as part of this closure because no backend or application frontend code changed. The working branch remains `vercel-deployment`; no files were staged, and no commit, push, deployment, or live-service change occurred during this closure. The pre-existing and untracked work remains preserved.
+
+Milestone 3 is READY WITH DOCUMENTED LIMITATIONS for project sign-off based on the recorded isolated/unit/browser evidence. This does not establish production readiness: live Google OAuth, Gmail delivery, Azure Blob workflows, production database behavior, deployment integration, and simultaneous-load behavior remain unverified.

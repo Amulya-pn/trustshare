@@ -62,10 +62,20 @@ def change_password(data: ChangePasswordRequest, request: Request, current_user:
         raise HTTPException(status_code=422, detail="New password confirmation does not match.")
     if data.new_password == data.current_password:
         raise HTTPException(status_code=422, detail="Choose a password different from your current password.")
-    current_user.hashed_password = hash_password(data.new_password)
-    db.query(AuthSession).filter(AuthSession.user_id == current_user.id, AuthSession.revoked_at.is_(None)).update(
-        {AuthSession.revoked_at: datetime.now(timezone.utc).replace(tzinfo=None)}, synchronize_session=False
+    # Lock sessions before changing the User row. Google-link callbacks use
+    # the same AuthSession -> User order, so password changes serialize with
+    # a callback without creating an inverted lock order.
+    active_sessions = (
+        db.query(AuthSession)
+        .filter(AuthSession.user_id == current_user.id, AuthSession.revoked_at.is_(None))
+        .order_by(AuthSession.session_id)
+        .with_for_update()
+        .all()
     )
+    revoked_at = datetime.now(timezone.utc).replace(tzinfo=None)
+    for auth_session in active_sessions:
+        auth_session.revoked_at = revoked_at
+    current_user.hashed_password = hash_password(data.new_password)
     try:
         db.commit()
     except Exception as exc:
@@ -96,7 +106,7 @@ def list_sessions(current_user: User = Depends(get_current_user), db: Session = 
 
 @router.delete("/sessions/{session_id}")
 def revoke_session(session_id: str, current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    session = db.query(AuthSession).filter(AuthSession.session_id == session_id, AuthSession.user_id == current_user.id, AuthSession.revoked_at.is_(None)).first()
+    session = db.query(AuthSession).filter(AuthSession.session_id == session_id, AuthSession.user_id == current_user.id, AuthSession.revoked_at.is_(None)).with_for_update().first()
     if session is None:
         raise HTTPException(status_code=404, detail="Session not found.")
     session.revoked_at = datetime.now(timezone.utc).replace(tzinfo=None)

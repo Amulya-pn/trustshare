@@ -12,6 +12,7 @@ export default defineConfig({
   workers: 1,
   reporter: "list",
   outputDir: path.join(os.tmpdir(), "trustshare-playwright-results"),
+  globalSetup: "./e2e/vite-global-setup.js",
 
   use: {
     baseURL,
@@ -21,10 +22,4 @@ export default defineConfig({
     screenshot: "only-on-failure",
   },
 
-  webServer: {
-    command: `"${process.execPath}" node_modules/vite/bin/vite.js --host 127.0.0.1 --port ${port} --strictPort`,
-    url: baseURL,
-    reuseExistingServer: false,
-    timeout: 30000,
-  },
 });

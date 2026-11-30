@@ -564,13 +564,33 @@ export function startMicrosoftLogin() {
 export async function startGoogleLink() {
   const response = await api.post("/auth/google/link/start", {});
 
-  if (!response.data?.authorization_url) {
+  const launchTicket = response.data?.launch_ticket;
+  const continuationEndpoint = response.data?.continuation_endpoint;
+  if (!launchTicket || continuationEndpoint !== "/auth/google/link/continue") {
     throw new Error(
-      "The server did not return a Google authorization URL."
+      "The server did not return a valid Google account-link request."
     );
   }
 
-  window.location.assign(response.data.authorization_url);
+  const apiBase = api.defaults.baseURL || API_BASE_URL || window.location.origin;
+  const continuationUrl = new URL(continuationEndpoint, apiBase);
+  const apiOrigin = new URL(apiBase, window.location.origin).origin;
+  if (continuationUrl.origin !== apiOrigin || continuationUrl.search || continuationUrl.hash) {
+    throw new Error("The server returned an invalid Google account-link endpoint.");
+  }
+
+  const form = document.createElement("form");
+  form.method = "POST";
+  form.action = continuationUrl.href;
+  form.acceptCharset = "UTF-8";
+  form.hidden = true;
+  const ticketField = document.createElement("input");
+  ticketField.type = "hidden";
+  ticketField.name = "launch_ticket";
+  ticketField.value = launchTicket;
+  form.appendChild(ticketField);
+  document.body.appendChild(form);
+  form.submit();
 }
 
 export async function startGoogleGmailConnect() {

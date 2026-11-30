@@ -2,12 +2,14 @@
 import os
 import logging
 import secrets
+import hashlib
+import json
 from datetime import datetime, timedelta, timezone
 from urllib.parse import quote
 
 
 from authlib.integrations.base_client.errors import OAuthError
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, Form, HTTPException, Request
 from fastapi.responses import JSONResponse, RedirectResponse
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -27,12 +29,18 @@ from app.auth import (
 )
 from app.rate_limit import enforce_auth_rate_limit
 from app.models import AuthSession, User, LinkedProvider
+from app.database import redis_client
 from app.gmail_service import save_gmail_credential
 from app.schemas import LoginRequest, RegisterRequest, TokenResponse, UserResponse
 
 
 router = APIRouter(prefix="/auth", tags=["Authentication"])
 oauth_logger = logging.getLogger("trustshare.oauth")
+GOOGLE_LINK_LAUNCH_TTL_SECONDS = 120
+GOOGLE_LINK_TRANSACTION_TTL_SECONDS = 600
+GOOGLE_LINK_STATE_PREFIX = "trustshare-link."
+GOOGLE_LINK_CONTINUATION_PATH = "/auth/google/link/continue"
+_ATOMIC_REDIS_GETDEL = "local value = redis.call('GET', KEYS[1]); if value then redis.call('DEL', KEYS[1]); end; return value"
 
 
 # ---------------------------------------------------------
@@ -109,6 +117,148 @@ def get_provider_client(provider: str):
         )
 
     return client
+
+
+def _google_link_key(kind: str, opaque_value: str) -> str:
+    digest = hashlib.sha256(opaque_value.encode("utf-8")).hexdigest()
+    return f"trustshare:oauth:google-link:{kind}:{digest}"
+
+
+def _store_google_link_transaction(kind: str, opaque_value: str, record: dict, ttl: int) -> None:
+    try:
+        stored = redis_client.set(
+            _google_link_key(kind, opaque_value),
+            json.dumps(record, separators=(",", ":")),
+            ex=ttl,
+            nx=True,
+        )
+    except Exception as exc:
+        oauth_logger.warning("Google link transaction storage unavailable: kind=%s error_type=%s", kind, type(exc).__name__)
+        raise HTTPException(status_code=503, detail="Google account linking is temporarily unavailable.") from None
+    if not stored:
+        raise HTTPException(status_code=503, detail="Google account linking could not be started. Please try again.")
+
+
+def _consume_google_link_transaction(kind: str, opaque_value: str) -> dict:
+    try:
+        raw = redis_client.eval(_ATOMIC_REDIS_GETDEL, 1, _google_link_key(kind, opaque_value))
+    except Exception as exc:
+        oauth_logger.warning("Google link transaction unavailable: kind=%s error_type=%s", kind, type(exc).__name__)
+        raise HTTPException(status_code=503, detail="Google account linking is temporarily unavailable.") from None
+    if not raw:
+        raise HTTPException(status_code=410, detail="This Google account-link attempt is invalid, expired, or already used. Start again.")
+    try:
+        record = json.loads(raw)
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=410, detail="This Google account-link attempt is invalid, expired, or already used. Start again.") from None
+    if not isinstance(record, dict):
+        raise HTTPException(status_code=410, detail="This Google account-link attempt is invalid, expired, or already used. Start again.")
+    return record
+
+
+def _session_binding(user: User, db: Session) -> dict:
+    session_id = getattr(user, "_session_id", None)
+    if not isinstance(session_id, str) or not session_id:
+        raise HTTPException(status_code=401, detail="An active TrustShare session is required to link Google.")
+    session = db.query(AuthSession).filter(
+        AuthSession.session_id == session_id,
+        AuthSession.user_id == user.id,
+    ).first()
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    if session is None or session.revoked_at is not None or session.expires_at <= now:
+        raise HTTPException(status_code=401, detail="This TrustShare session is no longer active. Sign in again.")
+    return {
+        "purpose": "google_account_link",
+        "user_id": int(user.id),
+        "session_id": session_id,
+        "session_version": int(getattr(user, "session_version", 0) or 0),
+        "created_at": int(now.replace(tzinfo=timezone.utc).timestamp()),
+        "expires_at": int((now + timedelta(seconds=GOOGLE_LINK_TRANSACTION_TTL_SECONDS)).replace(tzinfo=timezone.utc).timestamp()),
+    }
+
+
+def _validate_google_link_transaction(
+    record: dict,
+    db: Session,
+    *,
+    lock_for_link_commit: bool = False,
+) -> User:
+    now = int(datetime.now(timezone.utc).timestamp())
+    try:
+        user_id = int(record.get("user_id"))
+        session_id = record.get("session_id")
+        session_version = int(record.get("session_version"))
+        created_at = int(record.get("created_at"))
+        expires_at = int(record.get("expires_at"))
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=410, detail="This Google account-link attempt is invalid or expired. Start again.") from None
+    if (
+        record.get("purpose") != "google_account_link"
+        or not isinstance(session_id, str)
+        or not session_id
+        or created_at > now + 30
+        or expires_at <= now
+        or expires_at <= created_at
+        or expires_at - created_at > GOOGLE_LINK_TRANSACTION_TTL_SECONDS
+    ):
+        raise HTTPException(status_code=410, detail="This Google account-link attempt is invalid or expired. Start again.")
+
+    # Session revocation paths update AuthSession rows before flushing any
+    # User changes. Lock in that same order to keep callback/revocation
+    # transactions serializable without introducing an inverted lock order.
+    session_query = db.query(AuthSession).filter(
+        AuthSession.session_id == session_id,
+        AuthSession.user_id == user_id,
+    )
+    user_query = db.query(User).filter(User.id == user_id)
+    if lock_for_link_commit:
+        session_query = session_query.with_for_update()
+        user_query = user_query.with_for_update().populate_existing()
+    session = session_query.first()
+    user = user_query.first()
+    now_dt = datetime.now(timezone.utc).replace(tzinfo=None)
+    if (
+        user is None
+        or session is None
+        or session.revoked_at is not None
+        or session.expires_at <= now_dt
+        or int(getattr(user, "session_version", 0) or 0) != session_version
+    ):
+        raise HTTPException(status_code=401, detail="The TrustShare session that started linking is no longer active.")
+    return user
+
+
+async def _start_google_link_authorization(request: Request, user: User, db: Session):
+    binding = _session_binding(user, db)
+    state = GOOGLE_LINK_STATE_PREFIX + secrets.token_urlsafe(32)
+    client = get_provider_client("google")
+    authorization = await client.create_authorization_url(
+        GOOGLE_REDIRECT_URI,
+        state=state,
+        prompt="select_account",
+    )
+    if authorization.get("state") != state:
+        raise HTTPException(status_code=503, detail="Google account linking could not be started. Please try again.")
+
+    transaction = dict(binding)
+    transaction["expires_at"] = min(
+        int((datetime.now(timezone.utc) + timedelta(seconds=GOOGLE_LINK_TRANSACTION_TTL_SECONDS)).timestamp()),
+        int(transaction["created_at"]) + GOOGLE_LINK_TRANSACTION_TTL_SECONDS,
+    )
+    _store_google_link_transaction("state", state, transaction, GOOGLE_LINK_TRANSACTION_TTL_SECONDS)
+    try:
+        await client.save_authorize_data(
+            request,
+            redirect_uri=GOOGLE_REDIRECT_URI,
+            **authorization,
+        )
+    except Exception:
+        try:
+            redis_client.delete(_google_link_key("state", state))
+        except Exception:
+            oauth_logger.warning("Unable to remove incomplete Google link transaction")
+        raise HTTPException(status_code=503, detail="Google account linking could not be started. Please try again.") from None
+    return authorization
 
 
 def log_oauth_failure(request: Request, flow: str, exc: Exception):
@@ -286,7 +436,7 @@ def logout(
             AuthSession.session_id == session_id,
             AuthSession.user_id == current_user.id,
             AuthSession.revoked_at.is_(None),
-        ).first()
+        ).with_for_update().first()
         if session is not None:
             session.revoked_at = datetime.now(timezone.utc).replace(tzinfo=None)
             db.commit()
@@ -319,41 +469,48 @@ async def google_login(request: Request):
 async def google_link_login(
     request: Request,
     current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
 ):
-    client = get_provider_client("google")
-
-    request.session["google_link_user_id"] = current_user.id
-
-    return await client.authorize_redirect(
-        request,
-        GOOGLE_REDIRECT_URI,
-        prompt="select_account",
-    )
+    authorization = await _start_google_link_authorization(request, current_user, db)
+    return RedirectResponse(authorization["url"], status_code=HTTP_302_FOUND)
 
 
 @router.post("/google/link/start")
 async def google_link_start(
     request: Request,
     current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
 ):
-    client = get_provider_client("google")
-
-    request.session["google_link_user_id"] = current_user.id
-
-    authorization = await client.create_authorization_url(
-        GOOGLE_REDIRECT_URI,
-        prompt="select_account",
+    binding = _session_binding(current_user, db)
+    launch_ticket = secrets.token_urlsafe(32)
+    now = int(datetime.now(timezone.utc).timestamp())
+    launch_record = dict(binding)
+    launch_record["created_at"] = now
+    launch_record["expires_at"] = now + GOOGLE_LINK_LAUNCH_TTL_SECONDS
+    _store_google_link_transaction(
+        "launch", launch_ticket, launch_record, GOOGLE_LINK_LAUNCH_TTL_SECONDS
+    )
+    return JSONResponse(
+        {
+            "launch_ticket": launch_ticket,
+            "continuation_endpoint": GOOGLE_LINK_CONTINUATION_PATH,
+        },
+        headers={"Cache-Control": "no-store"},
     )
 
-    await client.save_authorize_data(
-        request,
-        redirect_uri=GOOGLE_REDIRECT_URI,
-        **authorization,
-    )
 
-    return {
-        "authorization_url": authorization["url"],
-    }
+@router.post("/google/link/continue")
+async def google_link_continue(
+    request: Request,
+    launch_ticket: str = Form(..., min_length=32, max_length=128),
+    db: Session = Depends(get_db),
+):
+    if request.headers.get("origin", "").rstrip("/") != FRONTEND_URL:
+        raise HTTPException(status_code=403, detail="Google account linking request origin is not allowed.")
+    launch_record = _consume_google_link_transaction("launch", launch_ticket)
+    user = _validate_google_link_transaction(launch_record, db)
+    authorization = await _start_google_link_authorization(request, user, db)
+    return RedirectResponse(authorization["url"], status_code=HTTP_302_FOUND)
 
 
 @router.get("/google/gmail/status")
@@ -430,11 +587,12 @@ async def google_callback(
     db: Session = Depends(get_db),
 ):
     client = get_provider_client("google")
+    state = request.query_params.get("state") or ""
+    is_link_flow = state.startswith(GOOGLE_LINK_STATE_PREFIX)
 
     try:
         token = await client.authorize_access_token(request)
     except OAuthError as exc:
-        request.session.pop("google_link_user_id", None)
         record_activity(
             "login_failed",
             provider="google",
@@ -447,6 +605,18 @@ async def google_callback(
             status_code=401,
             detail="Google sign-in failed. Please try again.",
         ) from exc
+
+    # Authlib must validate the callback state before the server-side link
+    # transaction can be consumed. Link states never fall through to login.
+    if is_link_flow:
+        link_transaction = _consume_google_link_transaction("state", state)
+        linked_account_user = _validate_google_link_transaction(
+            link_transaction,
+            db,
+            lock_for_link_commit=True,
+        )
+    else:
+        linked_account_user = None
 
     profile = token.get("userinfo")
 
@@ -467,21 +637,8 @@ async def google_callback(
             detail="A verified Google email is required.",
         )
 
-    link_user_id = request.session.pop("google_link_user_id", None)
-
-    if link_user_id is not None:
-        user = (
-            db.query(User)
-            .filter(User.id == link_user_id)
-            .first()
-        )
-
-        if user is None:
-            raise HTTPException(
-                status_code=401,
-                detail="TrustShare account not found.",
-            )
-
+    if is_link_flow:
+        user = linked_account_user
         linked_user = (
             db.query(User)
             .filter(User.provider_subject == provider_subject)
@@ -510,7 +667,7 @@ async def google_callback(
             db.rollback()
             raise HTTPException(
                 status_code=409,
-                detail="Unable to link this Google account.",
+                detail="This Google account could not be linked because it is already assigned to an account.",
             ) from exc
 
         record_activity("provider_linked", user.id, username=getattr(user, "full_name", None), provider="google")
